@@ -104,8 +104,27 @@ impl EngineSessionControl {
 
 #[async_trait::async_trait]
 impl SessionControl for EngineSessionControl {
-    async fn execute(&self, ctx: &ToolContext<'_>, name: &str, _args: &Value) -> Result<Value> {
+    async fn execute(&self, ctx: &ToolContext<'_>, name: &str, args: &Value) -> Result<Value> {
         match name {
+            "work_state_read" => {
+                let state = ctx
+                    .store
+                    .work_state(ctx.session_id, &ctx.scope.principal)
+                    .await?;
+                let sources = ctx.store.history_since(ctx.session_id, 0).await?.into_iter().rev().take(64).map(|(sequence, message)| json!({"sequence":sequence,"role":message.role,"preview":message.content.chars().take(256).collect::<String>()})).collect::<Vec<_>>();
+                Ok(
+                    json!({"state":state,"observations":ctx.store.work_observations(ctx.session_id,&ctx.scope.principal).await?,"recent_sources":sources,"authority":"unverified notes; not permissions or test evidence"}),
+                )
+            }
+            "work_state_update" => Ok(serde_json::to_value(
+                ctx.store
+                    .update_work_state(
+                        ctx.session_id,
+                        &ctx.scope.principal,
+                        serde_json::from_value(args.clone())?,
+                    )
+                    .await?,
+            )?),
             "budget_status" => self.budget_status(ctx).await,
             "context_status" => {
                 self.engine
@@ -114,11 +133,21 @@ impl SessionControl for EngineSessionControl {
             }
             "compact_context" => {
                 let rows = ctx.store.history_since(ctx.session_id, 0).await?;
-                let through = context::completed_request_boundary(&rows)
+                let through = context::compaction_boundary(&rows, false)
                     .context("no completed history before the current request")?;
                 // No tool from this request, including this call, is covered.
                 ensure!(through > 0, "no safe checkpoint boundary");
-                let (checkpoint, _, _) = self
+                let mut allowance = ctx.config.clone();
+                allowance.max_input_tokens = allowance
+                    .max_input_tokens
+                    .saturating_sub(self.spend.usage.input_tokens);
+                allowance.max_output_tokens = allowance
+                    .max_output_tokens
+                    .saturating_sub(self.spend.usage.output_tokens);
+                allowance.max_cost_usd = allowance
+                    .max_cost_usd
+                    .map(|cap| (cap - self.spend.cost_usd).max(0.0));
+                let (mut checkpoint, usage, cost) = self
                     .engine
                     .compact_context(
                         ctx.scope,
@@ -126,11 +155,14 @@ impl SessionControl for EngineSessionControl {
                         ctx.session_id,
                         Some(ctx.turn_id),
                         &self.selected,
-                        Arc::new(ctx.config.clone()),
+                        Arc::new(allowance),
                         false,
                         ctx.cancel.clone(),
+                        Some((&self.ctl, self.team.as_deref())),
                     )
                     .await?;
+                checkpoint["compaction_usage"] = serde_json::to_value(usage)?;
+                checkpoint["compaction_cost_usd"] = json!(cost);
                 Ok(checkpoint)
             }
             _ => bail!("unknown session operation"),

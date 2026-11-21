@@ -97,6 +97,11 @@ async fn interface(
     info: Info,
 ) -> Result<()> {
     let mut app = App::new(info);
+    if let Ok(value) = client.get(&format!("/v1/sessions/{session}/model")).await
+        && let Some(model) = value["model"].as_str()
+    {
+        app.info.model = model.into();
+    }
     match client.get(&format!("/v1/sessions/{session}/history")).await {
         Ok(history) => {
             if let Some(messages) = history.as_array() {
@@ -157,8 +162,26 @@ async fn interface(
                 }
             }
         }
+        let cooperative_build = matches!(&action, Action::BuildCooperative(_));
         match action {
             Action::None => {}
+            Action::Models => match client.get("/v1/models").await {
+                Ok(value) => {
+                    let rows = value.as_object().into_iter().flat_map(|map| map.iter()).map(|(alias, model)| {
+                        (alias.clone(), format!("{} · {} · {}", model["provider"].as_str().unwrap_or("?"), model["id"].as_str().unwrap_or("?"), if model["tools"].as_bool() == Some(true) { "herramientas configuradas" } else { "texto" }))
+                    }).collect();
+                    app.model_picker = Some(layeragent_ui::app::ModelPicker { rows, ..Default::default() });
+                }
+                Err(error) => app.model_picker = Some(layeragent_ui::app::ModelPicker { notice: Some(format!("No se pudieron cargar los modelos: {error}")), ..Default::default() }),
+            },
+            Action::SelectModel(model) => match client.post(&format!("/v1/sessions/{session}/model"), json!({"model":model})).await {
+                Ok(value) => { app.info.model = value["model"].as_str().unwrap_or("").into(); app.note("Modelo guardado para las próximas tareas; la tarea activa conserva su modelo."); }
+                Err(error) => app.model_picker = Some(layeragent_ui::app::ModelPicker { notice: Some(format!("No se pudo seleccionar el modelo: {error}")), ..Default::default() }),
+            },
+            Action::WorkState => match client.get(&format!("/v1/sessions/{session}/work-state")).await {
+                Ok(value) => app.note(&value.to_string()),
+                Err(error) => app.note(&format!("{error}")),
+            },
             Action::Context => match client.get(&format!("/v1/sessions/{session}/context")).await {
                 Ok(value) => app.note(&format!("Contexto estimado: {} tokens; ventana: {}. Historial completo conservado. Checkpoint: {}", value["estimated_tokens"], value["model_context_window"], value["checkpoint"]["kind"])),
                 Err(error) => app.note(&format!("No se pudo consultar el contexto: {error}")),
@@ -211,12 +234,12 @@ async fn interface(
                     let _ = output.send((generation, event)).await;
                 });
             }
-            Action::Send(prompt) => {
+            Action::Send(prompt) | Action::BuildCooperative(prompt) => {
                 cancel_on_start = false;
                 job = None;
                 if let Some(handle) = follower.take() { handle.abort(); }
                 view_generation += 1;
-                let options = crate::team::ExecutionOptions { execution: app.execution.clone(), budget_usd: app.budget_usd, ..Default::default() }.body()?;
+                let options = crate::team::ExecutionOptions { execution: app.execution.clone(), budget_usd: app.budget_usd, allow_write: cooperative_build, template: cooperative_build.then(|| "review".into()), ..Default::default() }.body()?;
                 follower = Some(spawn_follow(client.clone(), session.clone(), Some((prompt, options)), None, tx.clone(), view_generation));
             }
             Action::Plan(prompt) => {
@@ -307,6 +330,8 @@ async fn interface(
                     if let Some(handle) = follower.take() { handle.abort(); }
                     view_generation += 1;
                     app.reset_conversation();
+                    if let Ok(value) = client.get(&format!("/v1/sessions/{session}/model")).await
+                        && let Some(model) = value["model"].as_str() { app.info.model = model.into(); }
                 }
                 Err(e) => app.note(&format!("No se pudo crear la sesión: {e}")),
             },

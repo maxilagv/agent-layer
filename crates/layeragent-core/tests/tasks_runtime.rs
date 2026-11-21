@@ -130,13 +130,18 @@ impl Sandbox for NoopSandbox {
 async fn cancel_during_response_is_confirmed_and_terminal() -> Result<()> {
     let home = tempfile::tempdir()?;
     let workspace = tempfile::tempdir()?;
-    let engine = Engine::with_components(
-        home.path().into(),
-        "default".into(),
-        config(),
-        Arc::new(CancellableModel),
-        Arc::new(NoopSandbox),
-    )?;
+    let engine = {
+        let helper =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/layeragent");
+        layeragent_tools::git::configure_helper(helper)?;
+        Engine::with_components(
+            home.path().into(),
+            "default".into(),
+            config(),
+            Arc::new(CancellableModel),
+            Arc::new(NoopSandbox),
+        )
+    }?;
     let scope = Scope::local();
     let store = engine.store(&scope).await?;
     let task = new_task(&store, &scope, workspace.path()).await?;
@@ -276,21 +281,26 @@ async fn correction_waits_for_the_active_tool_and_is_applied_once() -> Result<()
     let first_saw = Arc::new(AtomicBool::new(false));
     let mut cfg = config();
     cfg.policy.write = true;
-    let engine = Engine::with_components(
-        home.path().into(),
-        "default".into(),
-        cfg,
-        Arc::new(CorrectionAwareModel {
-            saw_correction: saw_correction.clone(),
-            first_infer_saw_correction: first_saw.clone(),
-            inferences: Arc::new(AtomicUsize::new(0)),
-        }),
-        Arc::new(ToolGate {
-            started: started.clone(),
-            release: release.clone(),
-            calls: calls.clone(),
-        }),
-    )?;
+    let engine = {
+        let helper =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/layeragent");
+        layeragent_tools::git::configure_helper(helper)?;
+        Engine::with_components(
+            home.path().into(),
+            "default".into(),
+            cfg,
+            Arc::new(CorrectionAwareModel {
+                saw_correction: saw_correction.clone(),
+                first_infer_saw_correction: first_saw.clone(),
+                inferences: Arc::new(AtomicUsize::new(0)),
+            }),
+            Arc::new(ToolGate {
+                started: started.clone(),
+                release: release.clone(),
+                calls: calls.clone(),
+            }),
+        )
+    }?;
     let scope = Scope::local();
     let store = engine.store(&scope).await?;
     let task = new_task(&store, &scope, workspace.path()).await?;
@@ -459,13 +469,18 @@ async fn stale_or_second_approval_is_rejected() -> Result<()> {
     let mut cfg = config();
     cfg.policy.write = true;
     cfg.policy.approval_tools = vec!["write_file".into()];
-    let engine = Engine::with_components(
-        home.path().into(),
-        "default".into(),
-        cfg,
-        Arc::new(ApprovalModel),
-        Arc::new(FileSandbox),
-    )?;
+    let engine = {
+        let helper =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/layeragent");
+        layeragent_tools::git::configure_helper(helper)?;
+        Engine::with_components(
+            home.path().into(),
+            "default".into(),
+            cfg,
+            Arc::new(ApprovalModel),
+            Arc::new(FileSandbox),
+        )
+    }?;
     let scope = Scope::local();
     let store = engine.store(&scope).await?;
     let task = new_task(&store, &scope, workspace.path()).await?;

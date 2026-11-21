@@ -1,5 +1,10 @@
+#![forbid(unsafe_code)]
 mod backup;
 mod client;
+mod code;
+mod godeye;
+mod launch;
+mod mcp_client;
 mod remote;
 mod setup;
 mod team;
@@ -26,6 +31,11 @@ struct Args {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Prepare or inspect isolated language tooling.
+    Code {
+        #[command(subcommand)]
+        command: code::Command,
+    },
     /// Manage project permissions and the encrypted self-hosted remote bridge.
     Remote {
         #[command(subcommand)]
@@ -67,6 +77,11 @@ enum Command {
     Team {
         #[command(subcommand)]
         command: team::TeamCommand,
+    },
+    /// Bug-hunting audit, peer review and operator-approved attack.
+    Godeye {
+        #[command(subcommand)]
+        command: godeye::Command,
     },
     /// Resume a stored session.
     Resume {
@@ -168,8 +183,23 @@ enum Command {
     },
     Models,
     /// Expose the shared runtime through MCP over stdio.
-    Mcp,
+    Mcp {
+        #[command(subcommand)]
+        command: Option<mcp_client::Command>,
+    },
     Sessions,
+    /// Offline artifact retention; dry run unless --apply is supplied.
+    Artifacts {
+        #[arg(value_parser=["prune"])]
+        action: String,
+        #[arg(long, default_value_t = 30)]
+        older_than_days: u32,
+        #[arg(long, default_value = "default")]
+        tenant: String,
+        /// Delete listed old bytes; historical references will become unavailable.
+        #[arg(long)]
+        apply: bool,
+    },
     Auth {
         #[arg(value_parser=["login","logout"])]
         action: String,
@@ -198,12 +228,51 @@ enum Command {
         path: Option<PathBuf>,
         #[arg(long)]
         key_env: Option<String>,
+        #[arg(long)]
+        seal_file: Option<PathBuf>,
+        #[arg(long)]
+        trusted_signer: Option<String>,
     },
     Completions {
         shell: clap_complete::Shell,
     },
 }
+/// Writing to a closed stdout (`layeragent ... | head`) ends output, not the
+/// process with a panic; exit like the default SIGPIPE disposition would.
+fn exit_quietly_on_broken_pipe() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info
+            .payload()
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| info.payload().downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        if broken_pipe(payload) {
+            std::process::exit(141);
+        }
+        default(info);
+    }));
+}
+fn broken_pipe(message: &str) -> bool {
+    message.contains("Broken pipe (os error 32)")
+        || message.contains("kind: BrokenPipe")
+        || (message.starts_with("failed printing to stdout")
+            && (message.contains("os error 232") || message.contains("os error 109")))
+}
+/// Hidden helper arguments are produced by LayerAgent itself and must be UTF-8;
+/// anything else is refused with an error rather than a panic.
+fn helper_args() -> Result<Vec<String>> {
+    std::env::args_os()
+        .enumerate()
+        .map(|(index, arg)| {
+            arg.into_string()
+                .map_err(|_| anyhow::anyhow!("argument {index} is not valid UTF-8"))
+        })
+        .collect()
+}
 fn main() {
+    exit_quietly_on_broken_pipe();
     if let Err(error) = dispatch() {
         eprintln!(
             "LayerAgent: {}",
@@ -213,12 +282,31 @@ fn main() {
     }
 }
 fn dispatch() -> Result<()> {
-    let raw = std::env::args().collect::<Vec<_>>();
+    // Only LayerAgent's own helper entry points are read as strings here; user
+    // arguments go to clap, which reports invalid UTF-8 as a usage error.
+    let first = std::env::args_os().nth(1);
+    let helper = first
+        .as_deref()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|s| s.starts_with("__"));
+    let raw = if helper { helper_args()? } else { Vec::new() };
     if raw.get(1).is_some_and(|s| s == "__embed_worker") {
         return layeragent_storage::embedding_worker_main(
             raw.get(2).context("embedding model required")?,
             PathBuf::from(raw.get(3).context("embedding cache required")?),
         );
+    }
+    if raw.get(1).is_some_and(|s| s == "__code_index") {
+        return layeragent_code::helper();
+    }
+    if raw.get(1).is_some_and(|s| s == "__rea_inspect") {
+        println!(
+            "{}",
+            layeragent_rea::inspect_file(std::path::Path::new(
+                raw.get(2).context("inspection path required")?
+            ))?
+        );
+        return Ok(());
     }
     if raw.get(1).is_some_and(|s| s == "__sandbox_inner") {
         ensure!(
@@ -236,10 +324,13 @@ fn dispatch() -> Result<()> {
         let spec: layeragent_sandbox::BrowserInnerSpec = serde_json::from_str(&raw[2])?;
         return layeragent_sandbox::browser_inner(&spec, &raw[4..]);
     }
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?
-        .block_on(entry())
+        .build()?;
+    let result = runtime.block_on(entry());
+    // Dropping the runtime would wait forever for a blocking task that never returns.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+    result
 }
 async fn entry() -> Result<()> {
     let args = Args::parse();
@@ -264,8 +355,25 @@ async fn entry() -> Result<()> {
         None
     };
     match command {
+        Command::Code { command } => code::run(&home, &profile, command).await?,
         Command::Remote { command } => remote::dispatch(command).await?,
         Command::Backup { command } => backup::dispatch(&home, command)?,
+        Command::Artifacts {
+            action: _,
+            older_than_days,
+            tenant,
+            apply,
+        } => {
+            let _lease = layeragent_storage::backup::maintenance_lease(&home)?;
+            let store =
+                layeragent_storage::Storage::open(&home.join("data").join(&profile), &tenant)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &store.prune_artifacts(older_than_days, apply).await?
+                )?
+            );
+        }
         Command::Init {
             model,
             protocol,
@@ -314,7 +422,7 @@ async fn entry() -> Result<()> {
                 c.primary = "primary".into();
             }
             c.validate()?;
-            std::fs::write(&path, toml_string(&c)?)?;
+            layeragent_config::write_private_config(&path, &toml_string(&c)?)?;
             println!(
                 "Created {}\nRun layeragent doctor before executing tools.",
                 path.display()
@@ -469,6 +577,7 @@ async fn entry() -> Result<()> {
             let client = client::Client::connect(&home, &profile).await?;
             team::dispatch(&client, command).await?;
         }
+        Command::Godeye { command } => godeye::dispatch(&home, &profile, command).await?,
         Command::Resume {
             session,
             prompt,
@@ -522,11 +631,12 @@ async fn entry() -> Result<()> {
             }
         }
         Command::Tui { workspace, session } => {
-            let client = client::Client::connect(&home, &profile).await?;
-            let session = client.session(session, workspace.clone()).await?;
-            tui::run(client, session, workspace).await?;
+            launch::run(&home, &profile, workspace, session).await?;
         }
-        Command::Mcp => {
+        Command::Mcp {
+            command: Some(command),
+        } => mcp_client::run(&home, &profile, command).await?,
+        Command::Mcp { command: None } => {
             use rmcp::ServiceExt;
             let client = client::Client::connect(&home, &profile).await?;
             let service = layeragent_gateway::mcp::McpService {
@@ -620,7 +730,12 @@ async fn entry() -> Result<()> {
                 "import" => {
                     let source = name.context("a directory or an https Git URL to import")?;
                     let imported = if source.starts_with("https://") {
-                        skills_from_git(&state, &source)?
+                        skills_from_git(
+                            &state,
+                            &source,
+                            hash.as_deref()
+                                .context("--hash with the reviewed full Git commit is required")?,
+                        )?
                     } else {
                         let path = PathBuf::from(&source).canonicalize()?;
                         layeragent_skills::import(&state, &path, &path.to_string_lossy())?
@@ -662,6 +777,10 @@ async fn entry() -> Result<()> {
                     let review =
                         layeragent_skills::review(&state, &name.context("skill name required")?)?;
                     println!(
+                        "{}",
+                        team::terminal_text(&serde_json::to_string_pretty(&review)?)
+                    );
+                    println!(
                         "{} · {}\nOrigen: {}\nArchivos: {}\nScripts: {}\nEnlaces: {}\n\n{}",
                         review["name"].as_str().unwrap_or("?"),
                         review["description"].as_str().unwrap_or(""),
@@ -674,7 +793,11 @@ async fn entry() -> Result<()> {
                 }
                 "accept" => println!(
                     "{}",
-                    layeragent_skills::accept(&state, &name.context("skill name required")?)?
+                    layeragent_skills::accept(
+                        &state,
+                        &name.context("skill name required")?,
+                        &hash.context("--hash from skills review is required")?
+                    )?
                 ),
                 "reject" => {
                     layeragent_skills::reject(&state, &name.context("skill name required")?)?;
@@ -687,6 +810,8 @@ async fn entry() -> Result<()> {
             action,
             path,
             key_env,
+            seal_file,
+            trusted_signer,
         } => {
             let state = home.join("data").join(&profile);
             let store = layeragent_storage::Storage::open(&state, "default")?;
@@ -699,10 +824,17 @@ async fn entry() -> Result<()> {
                     )?
                 ),
                 "ledger" => println!("{}", serde_json::to_string_pretty(&store.ledger().await?)?),
-                "verify" => println!(
-                    "Verified head: {}",
-                    layeragent_storage::verify_ledger(&store.ledger().await?)?
-                ),
+                "verify" => {
+                    let seal: serde_json::Value = serde_json::from_slice(&std::fs::read(
+                        seal_file.context("--seal-file required")?,
+                    )?)?;
+                    layeragent_rea::verify_seal_trusted(
+                        &seal,
+                        &store.ledger().await?,
+                        &trusted_signer.context("--trusted-signer required")?,
+                    )?;
+                    println!("Ledger matches trusted seal");
+                }
                 "seal" => {
                     let key = std::env::var(key_env.context("--key-env required")?)
                         .context("signing key environment variable missing")?;
@@ -718,12 +850,13 @@ async fn entry() -> Result<()> {
             }
         }
         Command::Completions { shell } => {
-            clap_complete::generate(
-                shell,
-                &mut Args::command(),
-                "layeragent",
-                &mut std::io::stdout(),
-            );
+            let mut script = Vec::new();
+            clap_complete::generate(shell, &mut Args::command(), "layeragent", &mut script);
+            use std::io::Write;
+            match std::io::stdout().lock().write_all(&script) {
+                Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+                other => other?,
+            }
         }
     }
     Ok(())
@@ -783,6 +916,10 @@ async fn web(home: PathBuf, profile: String, bind: String, assets: Option<PathBu
     let client = client::Client::connect(&home, &profile).await?;
     drop(client);
     let assets = assets.unwrap_or_else(|| default_web_assets(&home));
+    ensure!(
+        assets.join("index.html").is_file(),
+        "web assets are not installed; provide an explicit trusted --assets directory"
+    );
     let config = layeragent_web::WebConfig::new(address, home, profile, assets);
     let (app, code) = layeragent_web::build(&config)?;
     println!("LayerAgent web interface: http://{address}");
@@ -800,14 +937,7 @@ async fn web(home: PathBuf, profile: String, bind: String, assets: Option<PathBu
 
 /// Locates the built frontend.
 fn default_web_assets(home: &std::path::Path) -> PathBuf {
-    let installed = home.join("web");
-    if installed.join("index.html").is_file() {
-        return installed;
-    }
-    std::env::current_dir()
-        .unwrap_or_else(|_| home.to_path_buf())
-        .join("frontend")
-        .join("dist")
+    home.join("web")
 }
 
 async fn serve(home: PathBuf, profile: String, ipc_only: bool) -> Result<()> {
@@ -876,14 +1006,19 @@ async fn serve(home: PathBuf, profile: String, ipc_only: bool) -> Result<()> {
         );
         let shutdown = engine.shutdown.clone();
         tokio::spawn(async move {
-            if let Err(e) = axum::serve(listener, router)
-                .with_graceful_shutdown(shutdown.cancelled_owned())
-                .await
+            if let Err(e) = layeragent_gateway::serve_bounded(
+                listener,
+                router,
+                shutdown,
+                layeragent_gateway::ConnectionLimits::default(),
+            )
+            .await
             {
                 tracing::error!(error=%e,"IPC server failed");
             }
         });
     }
+    force_exit_after_shutdown_grace(engine.shutdown.clone());
     let reload_engine = engine.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
@@ -905,15 +1040,22 @@ async fn serve(home: PathBuf, profile: String, ipc_only: bool) -> Result<()> {
         );
         let listener = tokio::net::TcpListener::bind(&config.gateway.bind).await?;
         let shutdown_engine = engine.clone();
+        tokio::spawn(async move {
+            tokio::select! {_=tokio::signal::ctrl_c()=>{},_=shutdown_engine.shutdown.cancelled()=>{}}
+            shutdown_engine.stop();
+        });
         let router =
             layeragent_gateway::router(layeragent_gateway::ApiState::new(engine.clone(), false));
         eprintln!("LayerAgent API listening on {}", config.gateway.bind);
-        axum::serve(listener, router)
-            .with_graceful_shutdown(async move {
-                tokio::select! {_=tokio::signal::ctrl_c()=>{},_=shutdown_engine.shutdown.cancelled()=>{}}
-                shutdown_engine.stop();
-            })
-            .await?;
+        // Unauthenticated peers get a bounded share of descriptors; the owner-only
+        // UNIX socket keeps the rest (see deploy/layeragent.service LimitNOFILE).
+        layeragent_gateway::serve_bounded(
+            listener,
+            router,
+            engine.shutdown.clone(),
+            layeragent_gateway::ConnectionLimits::default(),
+        )
+        .await?;
         engine.shutdown_gracefully().await?;
     }
     let _ = std::fs::remove_file(runtime.join(format!("{profile}.sock")));
@@ -922,24 +1064,87 @@ async fn serve(home: PathBuf, profile: String, ipc_only: bool) -> Result<()> {
     Ok(())
 }
 
+/// Seconds a stopping daemon gets before the process exits regardless. Work that
+/// never yields (a stuck blocking thread, a CPU-bound task on a worker) cannot
+/// otherwise be interrupted, and the runtime would wait for it forever.
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+fn force_exit_after_shutdown_grace(shutdown: tokio_util::sync::CancellationToken) {
+    tokio::spawn(async move {
+        shutdown.cancelled().await;
+        // A plain thread keeps counting even if every async worker is blocked.
+        std::thread::spawn(|| {
+            std::thread::sleep(SHUTDOWN_GRACE);
+            eprintln!(
+                "LayerAgent: shutdown exceeded {}s; exiting with work still running (it will be reconciled on restart)",
+                SHUTDOWN_GRACE.as_secs()
+            );
+            std::process::exit(1);
+        });
+    });
+}
+
 /// Clones a public catalog without history and imports its skills.
-fn skills_from_git(state: &std::path::Path, url: &str) -> Result<Vec<serde_json::Value>> {
+fn skills_from_git(
+    state: &std::path::Path,
+    url: &str,
+    commit: &str,
+) -> Result<Vec<serde_json::Value>> {
     ensure!(
         url.starts_with("https://") && !url.contains(char::is_whitespace) && !url.contains('@'),
         "only https Git URLs without credentials can be imported"
+    );
+    ensure!(
+        [40, 64].contains(&commit.len()) && commit.bytes().all(|b| b.is_ascii_hexdigit()),
+        "full catalog commit hash required"
     );
     let scratch = state.join(".skill-import");
     private_dir(&scratch)?;
     let checkout = scratch.join(layeragent_protocol::new_id());
     let imported = (|| {
         let status = std::process::Command::new("git")
-            .args(["clone", "--depth", "1", "--quiet", "--", url])
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "clone",
+                "--no-checkout",
+                "--quiet",
+                "--",
+                url,
+            ])
             .arg(&checkout)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", "/nonexistent")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_TERMINAL_PROMPT", "0")
             .status()
             .context("git is required to import from a repository")?;
         ensure!(status.success(), "git clone failed for {url}");
-        layeragent_skills::import(state, &checkout, url)
+        let status = std::process::Command::new("git")
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.attributesFile=/dev/null",
+                "checkout",
+                "--detach",
+                commit,
+            ])
+            .current_dir(&checkout)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", "/nonexistent")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .status()?;
+        ensure!(status.success(), "reviewed catalog commit is unavailable");
+        layeragent_skills::import(state, &checkout, &format!("{url}@{commit}"))
     })();
     let _ = std::fs::remove_dir_all(&checkout);
     imported

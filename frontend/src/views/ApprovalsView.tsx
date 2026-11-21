@@ -15,7 +15,7 @@ import { EmptyState, ErrorState, LoadingState, ReconnectingBanner } from '../com
 import { Modal } from '../components/Modal';
 import { errorMessage, isConflict } from '../api/client';
 import type { ApprovalRequest, TaskEvent } from '../api/types';
-import { formatDuration, prettyJson, remainingMs } from '../utils/format';
+import { formatDuration, prettyJson, remainingMs, safeReviewText } from '../utils/format';
 
 export function ApprovalsView() {
   const { client } = useApp();
@@ -148,7 +148,7 @@ export function ApprovalsView() {
                   setSelected(approval);
                 }}
               >
-                <span className="list__title">{approval.call.name}</span>
+                <span className="list__title">{safeReviewText(approval.call.name)}</span>
                 <span className="list__meta">{approval.approval_id}</span>
                 <span className="list__meta">task {approval.task_id ?? '—'}</span>
                 <span className="list__state">review</span>
@@ -160,6 +160,7 @@ export function ApprovalsView() {
 
       {selected ? (
         <ApprovalDialog
+          key={selected.approval_id}
           approval={selected}
           busy={busy}
           onClose={() => setSelected(null)}
@@ -182,6 +183,19 @@ function ApprovalDialog({
   onDecide: (allow: boolean) => void;
 }) {
   const [now, setNow] = useState(() => Date.now());
+  const [reviewed, setReviewed] = useState(false);
+  const review = useRef<HTMLDivElement>(null);
+  const readThrough = useRef(0);
+  const reviewText = safeReviewText(prettyJson(approval));
+  const oversized = reviewText.length > 1_048_576;
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      const element = review.current;
+      if (element) readThrough.current = element.clientHeight;
+      if (element && element.scrollHeight <= element.clientHeight + 1) setReviewed(true);
+    }, 750);
+    return () => clearTimeout(timer);
+  }, []);
 
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 1000);
@@ -192,20 +206,25 @@ function ApprovalDialog({
 
   return (
     <Modal title="Approval required" onClose={onClose}>
+      <div ref={review} className="approval-review" dir="ltr" onScroll={event => {
+        const element = event.currentTarget;
+        if (element.scrollTop <= readThrough.current + 2) readThrough.current = Math.max(readThrough.current, element.scrollTop + element.clientHeight);
+        if (readThrough.current >= element.scrollHeight - 2) setReviewed(true);
+      }}>
       <dl className="details">
         <div className="details__row">
           <dt>Tool call</dt>
-          <dd data-testid="approval-call">{approval.call.name}</dd>
+          <dd data-testid="approval-call">{safeReviewText(approval.call.name)}</dd>
         </div>
         <div className="details__row">
           <dt>Call id</dt>
-          <dd>{approval.call.id}</dd>
+          <dd>{safeReviewText(approval.call.id)}</dd>
         </div>
         <div className="details__row">
           <dt>Arguments</dt>
           <dd>
             <pre className="details__pre" data-testid="approval-arguments">
-              {prettyJson(approval.call.arguments)}
+              {oversized ? "Approval exceeds the review limit; deny this operation." : safeReviewText(prettyJson(approval.call.arguments))}
             </pre>
           </dd>
         </div>
@@ -213,7 +232,7 @@ function ApprovalDialog({
           <dt>Destination</dt>
           <dd>
             <pre className="details__pre" data-testid="approval-destination">
-              {prettyJson(approval.destination)}
+              {safeReviewText(prettyJson(approval.destination))}
             </pre>
           </dd>
         </div>
@@ -221,7 +240,7 @@ function ApprovalDialog({
           <dt>Action context</dt>
           <dd>
             <pre className="details__pre" data-testid="approval-context">
-              {prettyJson(approval.action_context)}
+              {safeReviewText(prettyJson(approval.action_context))}
             </pre>
           </dd>
         </div>
@@ -236,6 +255,8 @@ function ApprovalDialog({
           </dd>
         </div>
       </dl>
+      <pre>{oversized ? 'Approval exceeds review limit. Deny and request a smaller operation.' : reviewText}</pre>
+      </div>
       <div className="modal__footer">
         <button
           type="button"
@@ -249,7 +270,7 @@ function ApprovalDialog({
           type="button"
           className="button button--primary"
           onClick={() => onDecide(true)}
-          disabled={busy}
+          disabled={busy || oversized || !reviewed || remaining <= 0}
         >
           Approve
         </button>

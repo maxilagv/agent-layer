@@ -32,13 +32,14 @@ def main():
             port = listener.getsockname()[1]
         config = home / 'config.toml'
         config.write_text(config.read_text().replace('127.0.0.1:9473', f'127.0.0.1:{port}'))
-        environment = dict(os.environ, LAYERAGENT_TOKEN='recovery-owner-token')
+        fixture_token = 'recovery-owner-token-000000000000000000000000'
+        environment = dict(os.environ, LAYERAGENT_TOKEN=fixture_token)
         process = None
 
         def request(path, payload=None):
             data = None if payload is None else json.dumps(payload).encode()
             req = urllib.request.Request(f'http://127.0.0.1:{port}{path}', data=data,
-                                         headers={'Authorization': 'Bearer recovery-owner-token',
+                                         headers={'Authorization': 'Bearer ' + fixture_token,
                                                   'Content-Type': 'application/json'})
             with urllib.request.urlopen(req, timeout=5) as response:
                 return json.loads(response.read())

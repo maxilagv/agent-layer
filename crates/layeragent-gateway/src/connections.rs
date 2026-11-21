@@ -82,7 +82,7 @@ fn mcp(server: &McpServer, name: &str, state: Option<&Value>, revision: i64) -> 
             "disabled",
             Some("server is disabled in configuration".into()),
         )
-    } else if server.grant.is_none() {
+    } else if server.grant.is_none() && server.external.is_none() {
         (
             "insufficient_permission",
             Some("a restricted grant is required before MCP tools or resources are usable".into()),
@@ -95,8 +95,8 @@ fn mcp(server: &McpServer, name: &str, state: Option<&Value>, revision: i64) -> 
         "kind": "mcp",
         "name": name,
         "account": server.url.as_deref().and_then(|url| reqwest::Url::parse(url).ok()).and_then(|url| url.host_str().map(str::to_string)),
-        "projects": [],
-        "operations": if server.grant.is_some() { json!(["tools", "resources"]) } else { json!(["tools"]) },
+        "projects": server.external.as_ref().map(|e| vec![e.workspace.to_string_lossy().into_owned()]).unwrap_or_default(),
+        "operations": if server.external.is_some() { json!(["tools", "resources", "prompts"]) } else if server.grant.is_some() { json!(["tools", "resources"]) } else { json!(["tools"]) },
         "status": state.and_then(|s| s["last_probe"].as_str()).unwrap_or(status),
         "revision": revision,
         "enabled": enabled(state, server.enabled),
@@ -179,6 +179,9 @@ pub(super) async fn connections(
     State(s): State<ApiState>,
     axum::Extension(i): axum::Extension<Identity>,
 ) -> ApiResult<Json<Value>> {
+    if !i.owner {
+        return Err(ApiError::forbidden(anyhow::anyhow!("owner required")));
+    }
     let config = s.engine.config().await;
     let store = s.engine.store(&i.scope).await?;
     Ok(Json(json!(list(
@@ -241,7 +244,16 @@ async fn probe_provider(provider: &Provider) -> (&'static str, String) {
     }
 }
 
-async fn probe_mcp(server: &McpServer) -> (&'static str, String) {
+async fn probe_mcp(name: &str, server: &McpServer, config: &Config) -> (&'static str, String) {
+    if server.external.is_some() {
+        return match layeragent_tools::external_mcp::inspect(name, server, &config.policy, tokio_util::sync::CancellationToken::new()).await {
+            Ok(value) => ("reachable", format!("MCP catalog received; review hash {}", value["catalog_sha256"].as_str().unwrap_or_default())),
+            Err(_) => ("rejected", "MCP handshake or catalog failed; inspect credentials, host confinement and server compatibility".into()),
+        };
+    }
+    if server.adapter.as_deref() == Some("project-files") {
+        return ("configured", "built-in project-files adapter".into());
+    }
     if let Some(command) = &server.command {
         let Some(binary) = command.first() else {
             return ("unknown", "empty command".into());
@@ -316,7 +328,7 @@ pub(super) async fn action(
                     None => ("unknown", "connection vanished from configuration".into()),
                 },
                 "mcp" => match config.mcp.get(&name) {
-                    Some(server) => probe_mcp(server).await,
+                    Some(server) => probe_mcp(&name, server, &config).await,
                     None => ("unknown", "connection vanished from configuration".into()),
                 },
                 "channel" => match config.channels.get(&name) {
@@ -338,8 +350,18 @@ pub(super) async fn action(
                 _ => ("unknown", "unsupported connection kind".into()),
             };
             store
-                .set_connection_enabled(&connection, &kind, &name, true, Some(status))
+                .record_connection_probe(
+                    &connection,
+                    &kind,
+                    &name,
+                    item["enabled"].as_bool().unwrap_or(false),
+                    status,
+                )
                 .await?;
+            if let Some((enabled, generation)) = store.connection_state(&connection).await? {
+                item["enabled"] = json!(enabled);
+                item["generation"] = json!(generation);
+            }
             item["status"] = json!(status);
             item["detail"] = json!(detail);
         }
@@ -348,6 +370,9 @@ pub(super) async fn action(
             store
                 .set_connection_enabled(&connection, &kind, &name, enable, None)
                 .await?;
+            if !enable {
+                s.engine.invalidate_authority()?;
+            }
             let previous = item["status"].as_str().unwrap_or("configured").to_string();
             item["enabled"] = json!(enable);
             item["status"] = json!(if enable { previous } else { "disabled".into() });

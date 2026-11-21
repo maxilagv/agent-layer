@@ -3,7 +3,15 @@
 Description=LayerAgent offline encrypted backup
 
 [Service]
+ProtectClock=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+RestrictRealtime=true
+LockPersonality=true
 Type=oneshot
+RuntimeDirectory=layeragent-backup
 UMask=0077
-ExecStart=/usr/bin/python3 /opt/layeragent/scripts/backup_home.py --binary %h/.local/bin/layeragent --home %h/.config/layeragent --directory %h/.local/share/layeragent-backups --recipient-file %h/.config/layeragent/backup-recipient.txt --keep 14 --service layeragent.service
+ExecStart=/usr/bin/python3 /opt/layeragent/scripts/backup_home.py --binary %h/.local/bin/layeragent --home %h/.config/layeragent --directory %h/.local/share/layeragent-backups --recipient-file %h/.config/layeragent-backup/recipient.txt --signing-key %h/.config/layeragent-backup/signing.key --keep 14 --service layeragent.service --restart-marker %t/layeragent-backup/restart
 TimeoutStartSec=15min
+ExecStopPost=/usr/bin/python3 /opt/layeragent/scripts/backup_home.py --resume-service %t/layeragent-backup/restart layeragent.service

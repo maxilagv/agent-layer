@@ -91,9 +91,9 @@ for activation, controls, exports and the limits of this evidence.
 | Cooperative teams | Direct durable messaging, read-only roles, terminal panel, pause/resume and evidence export | Scripted provider and explicit native qualification; real-model quality remains unqualified |
 | Models | Five wire adapters, authorized fallback and circuit breakers | Live provider compatibility must be qualified separately |
 | Memory | SQLite WAL/FULL, FTS5/BM25, revisions and optional vector retrieval | Lexical retrieval has no model-download requirement |
-| Skills | Progressive discovery, staged fixtures, promotion, versions and rollback | Promotion requires a working sandbox |
+| Skills | Progressive discovery, staged fixtures, promotion, versions and rollback | Activation requires operator acceptance of the reviewed hash |
 | Browser | Dedicated Chromium, isolated profile, DOM tools, screenshots and network/console inspection | Linux confinement required; host attach/visible fallback disabled |
-| Integrations | Verified project-files MCP adapter, owner MCP server and messaging connectors | Arbitrary MCP servers require effective restrictions before enablement |
+| Integrations | Project-files broker, confined stdio, reviewed HTTP MCP, owner MCP server and messaging connectors | Remote MCP trusts the service account scope; OAuth uses discovery, PKCE and the OS keyring; service qualification is recorded separately |
 | Remote bridge | Signed/encrypted jobs, mTLS runners, PostgreSQL leases and local effect receipts | Linux personal/self-hosted; qualify each deployment host |
 | Analysis | Native metadata, entropy, hash-linked evidence and analyzer bridges | External analyzers are optional dependencies |
 | Recovery | Durable effect intent, interrupted-state reconciliation and uncertain deliveries | Unknown effects require reconciliation before retry |
@@ -277,7 +277,7 @@ max_output_bytes = 1048576
 cpu_secs = 120
 file_size_bytes = 268435456
 open_files = 256
-cgroup = false
+cgroup = true
 
 [privacy]
 local_models_only = true
@@ -342,7 +342,7 @@ layeragent skills versions SKILL_NAME
 layeragent skills rollback SKILL_NAME --hash ARCHIVED_VERSION_HASH
 ```
 
-Skills are staged, fixture-tested in isolation and versioned before promotion. Detected credentials reject a draft. Independent general quality evaluation is still needed: a passed fixture establishes only that fixture's behavior.
+Skills are staged and fixture-tested in isolation, then wait for operator review and acceptance of the exact hash before activation. Detected credentials reject a draft. Independent general quality evaluation is still needed: a passed fixture establishes only that fixture's behavior.
 
 ## MCP and messaging
 
@@ -354,7 +354,7 @@ layeragent remote grant --root /srv/projects/demo --project demo \
 layeragent remote project-files --grant grant.json
 ```
 
-To enable that adapter inside the agent, use `adapter = "project-files"` plus the explicit generated grant under `[mcp.NAME]`; do not set `command` or `url`. Legacy arbitrary HTTP/stdio servers are disabled until their effect restrictions can be verified. Tool names and annotations never confer authority. [Permission model and configuration →](docs/14-remote-execution-and-mcp-trust.md)
+To enable that adapter inside the agent, use `adapter = "project-files"` plus the explicit generated grant under `[mcp.NAME]`; do not set `command` or `url`. External servers can instead use confined offline stdio or explicitly trusted HTTP account boundaries with a reviewed catalog. [Connection commands and limits →](docs/17-mcp-connections.md) Tool names and annotations never confer authority. [Permission model and configuration →](docs/14-remote-execution-and-mcp-trust.md)
 
 The encrypted remote bridge has separate mTLS identities, explicit pairing, project-bound grants, PostgreSQL assignments, 60-second maximum leases and local durable receipts. Runners connect outward; model credentials stay on the authorized computer. [Install, pair, operate and recover →](docs/14-remote-execution-and-mcp-trust.md)
 
@@ -436,9 +436,11 @@ Save the printed public recipient, then:
 
 ```bash
 layeragent stop
-layeragent backup create --output /backups/layeragent-backup-00000000000000000001.age --recipient YOUR_AGE_RECIPIENT
-layeragent backup verify --archive /backups/layeragent-backup-00000000000000000001.age --identity /secure/location/backup.identity
-layeragent backup restore --archive /backups/layeragent-backup-00000000000000000001.age --identity /secure/location/backup.identity --destination /new/private/layeragent-home
+layeragent backup signing-keygen --output /secure/location/backup.signing-key
+# Pin the printed public signing key through an independent trusted channel.
+layeragent backup create --signing-key /secure/location/backup.signing-key --output /backups/layeragent-backup-00000000000000000001.age --recipient YOUR_AGE_RECIPIENT
+layeragent backup verify --trusted-signer YOUR_PINNED_SIGNING_PUBLIC_KEY --archive /backups/layeragent-backup-00000000000000000001.age --identity /secure/location/backup.identity
+layeragent backup restore --trusted-signer YOUR_PINNED_SIGNING_PUBLIC_KEY --archive /backups/layeragent-backup-00000000000000000001.age --identity /secure/location/backup.identity --destination /new/private/layeragent-home
 layeragent backup retain --directory /backups --keep 7
 ```
 

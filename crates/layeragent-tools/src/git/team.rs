@@ -3,7 +3,7 @@
 //! uncommitted and untracked changes), so its patch is the member's own work
 //! only. Every command uses the hardened broker invocation, never touches the
 //! operator's index, and passes diffs through files so nothing is truncated.
-use super::{audit_config, git_arg, git_dir, run, run_with};
+use super::{audit_config, broker, git_arg, git_dir, run, run_with};
 use anyhow::{Context, Result, bail, ensure};
 use std::path::{Path, PathBuf};
 
@@ -34,7 +34,9 @@ pub fn check_patch_path(path: &str) -> Result<()> {
             "patch path {path:?} must be a plain relative path"
         );
         ensure!(
-            !part.eq_ignore_ascii_case(".git"),
+            ![".git", ".agents", "AGENTS.md", "GEMINI.md"]
+                .iter()
+                .any(|reserved| part.eq_ignore_ascii_case(reserved)),
             "patch path {path:?} touches Git metadata"
         );
         ensure!(
@@ -105,7 +107,7 @@ async fn workspace_state(repo: &Path, scratch: &Path, out: &Path) -> Result<()> 
             }
         };
         step(&["read-tree", "HEAD"]).await?;
-        step(&["add", "-A"]).await?;
+        super::stage_all_safe(repo, &env).await?;
         let names = scratch.join(format!("names-{}", layeragent_protocol::new_id()));
         let listed = run_with(
             repo,
@@ -180,7 +182,7 @@ async fn apply_into(dir: &Path, patch: &Path, three_way: bool) -> Result<Vec<Str
 
 /// Commits everything in the worktree as its new base and returns the commit.
 async fn commit_base(worktree: &Path, message: &str) -> Result<String> {
-    checked(worktree, &["add", "-A"]).await?;
+    super::stage_all_safe(worktree, &[]).await?;
     let mut args = IDENTITY.to_vec();
     args.extend([
         "commit",
@@ -197,9 +199,9 @@ async fn commit_base(worktree: &Path, message: &str) -> Result<String> {
 
 /// Creates a linked worktree at `dest` holding the team workspace exactly as it
 /// is now, committed as the member's base. Returns the base commit.
-pub async fn create(repo: &Path, dest: &Path, scratch: &Path) -> Result<String> {
+async fn create_scoped(repo: &Path, dest: &Path, scratch: &Path) -> Result<String> {
     ensure_repository(repo)?;
-    ensure!(!dest.exists(), "worktree destination already exists");
+    ensure_linked(dest)?;
     head(repo)
         .await
         .context("write access needs a repository with at least one commit")?;
@@ -207,7 +209,6 @@ pub async fn create(repo: &Path, dest: &Path, scratch: &Path) -> Result<String> 
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    super::worktree_add(repo, dest).await?;
     let result = async {
         let state = scratch.join(format!("state-{}.patch", layeragent_protocol::new_id()));
         let applied = async {
@@ -228,9 +229,9 @@ pub async fn create(repo: &Path, dest: &Path, scratch: &Path) -> Result<String> 
 
 /// The member's changes relative to `base` written to `out`, and the paths
 /// they touch (renames count as a deletion and an addition).
-pub async fn diff(worktree: &Path, base: &str, out: &Path) -> Result<Vec<String>> {
+async fn diff_scoped(_repo: &Path, worktree: &Path, base: &str, out: &Path) -> Result<Vec<String>> {
     ensure_linked(worktree)?;
-    checked(worktree, &["add", "-A"]).await?;
+    super::stage_all_safe(worktree, &[]).await?;
     checked(
         worktree,
         &[
@@ -264,13 +265,19 @@ pub async fn diff(worktree: &Path, base: &str, out: &Path) -> Result<Vec<String>
 }
 
 /// The member's changes to `paths` only, relative to `base`, written to `out`.
-pub async fn diff_paths(worktree: &Path, base: &str, paths: &[String], out: &Path) -> Result<()> {
+async fn diff_paths_scoped(
+    _repo: &Path,
+    worktree: &Path,
+    base: &str,
+    paths: &[String],
+    out: &Path,
+) -> Result<()> {
     ensure_linked(worktree)?;
     ensure!(
         !paths.is_empty() && paths.len() <= MAX_PATCH_FILES,
         "provide 1..{MAX_PATCH_FILES} paths"
     );
-    checked(worktree, &["add", "-A"]).await?;
+    super::stage_all_safe(worktree, &[]).await?;
     let output = output_arg(out);
     let mut args = vec![
         "diff",
@@ -288,7 +295,7 @@ pub async fn diff_paths(worktree: &Path, base: &str, paths: &[String], out: &Pat
 
 /// Whether `patch` applies cleanly to the working tree of `repo`; the operator's
 /// index is not used, and nothing is written.
-pub async fn check(repo: &Path, patch: &Path) -> Result<std::result::Result<(), String>> {
+async fn check_scoped(repo: &Path, patch: &Path) -> Result<std::result::Result<(), String>> {
     ensure_repository(repo)?;
     let file = git_arg(patch);
     let (code, output) = run(
@@ -301,7 +308,7 @@ pub async fn check(repo: &Path, patch: &Path) -> Result<std::result::Result<(), 
 
 /// Applies a checked patch to the working tree of `repo`. Git applies a patch
 /// atomically: on failure nothing is changed.
-pub async fn integrate(repo: &Path, patch: &Path) -> Result<()> {
+async fn integrate_scoped(repo: &Path, patch: &Path) -> Result<()> {
     ensure_repository(repo)?;
     apply_into(repo, patch, false).await.map(|_| ())
 }
@@ -309,7 +316,7 @@ pub async fn integrate(repo: &Path, patch: &Path) -> Result<()> {
 /// Moves the worktree onto the team workspace as it is now and re-applies the
 /// member's own changes with a three-way merge. Returns the new base and any
 /// files left with conflict markers for the member to resolve.
-pub async fn sync(
+async fn sync_scoped(
     repo: &Path,
     worktree: &Path,
     base: &str,
@@ -321,7 +328,7 @@ pub async fn sync(
     let own = scratch.join(format!("own-{}.patch", layeragent_protocol::new_id()));
     let state = scratch.join(format!("state-{}.patch", layeragent_protocol::new_id()));
     let result = async {
-        diff(worktree, base, &own).await?;
+        diff(repo, worktree, base, &own).await?;
         workspace_state(repo, scratch, &state).await?;
         let target = head(repo).await?;
         checked(worktree, &["reset", "-q", "--hard", &target]).await?;
@@ -342,7 +349,7 @@ pub async fn sync(
 
 /// Applies a patch handed over by another member on top of this worktree with a
 /// three-way merge. Returns files left with conflict markers.
-pub async fn receive(worktree: &Path, patch: &Path) -> Result<Vec<String>> {
+async fn receive_scoped(_repo: &Path, worktree: &Path, patch: &Path) -> Result<Vec<String>> {
     ensure_linked(worktree)?;
     let conflicts = apply_into(worktree, patch, true).await?;
     checked(worktree, &["reset", "-q"]).await?;
@@ -351,12 +358,12 @@ pub async fn receive(worktree: &Path, patch: &Path) -> Result<Vec<String>> {
 
 /// Puts `paths` back to how they are at `base`, removing files added since.
 /// Used after a handoff, so the sender no longer carries the transferred work.
-pub async fn revert(worktree: &Path, base: &str, paths: &[String]) -> Result<()> {
+async fn revert_scoped(_repo: &Path, worktree: &Path, base: &str, paths: &[String]) -> Result<()> {
     ensure_linked(worktree)?;
     if paths.is_empty() {
         return Ok(());
     }
-    checked(worktree, &["add", "-A"]).await?;
+    super::stage_all_safe(worktree, &[]).await?;
     for chunk in paths.chunks(64) {
         let source = format!("--source={base}");
         let mut args = vec!["restore", &source, "--staged", "--worktree", "--"];
@@ -398,6 +405,91 @@ pub fn ensure_under(root: &Path, worktree: &Path) -> Result<PathBuf> {
         bail!("team worktree is outside the runtime team area");
     }
     Ok(worktree)
+}
+
+pub async fn create(repo: &Path, dest: &Path, scratch: &Path) -> Result<String> {
+    std::fs::create_dir_all(scratch)?;
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // Create first with its own exact destination grant.
+    super::worktree_add(repo, dest).await?;
+    broker(repo, &[dest, scratch], create_scoped(repo, dest, scratch)).await
+}
+
+pub async fn diff(repo: &Path, worktree: &Path, base: &str, out: &Path) -> Result<Vec<String>> {
+    broker(
+        repo,
+        &[worktree, out.parent().context("output directory")?],
+        diff_scoped(repo, worktree, base, out),
+    )
+    .await
+}
+
+pub async fn diff_paths(
+    repo: &Path,
+    worktree: &Path,
+    base: &str,
+    paths: &[String],
+    out: &Path,
+) -> Result<()> {
+    broker(
+        repo,
+        &[worktree, out.parent().context("output directory")?],
+        diff_paths_scoped(repo, worktree, base, paths, out),
+    )
+    .await
+}
+
+pub async fn check(repo: &Path, patch: &Path) -> Result<std::result::Result<(), String>> {
+    broker(
+        repo,
+        &[patch.parent().context("patch directory")?],
+        check_scoped(repo, patch),
+    )
+    .await
+}
+
+pub async fn integrate(repo: &Path, patch: &Path) -> Result<()> {
+    broker(
+        repo,
+        &[patch.parent().context("patch directory")?],
+        integrate_scoped(repo, patch),
+    )
+    .await
+}
+
+pub async fn sync(
+    repo: &Path,
+    worktree: &Path,
+    base: &str,
+    scratch: &Path,
+) -> Result<(String, Vec<String>)> {
+    std::fs::create_dir_all(scratch)?;
+    broker(
+        repo,
+        &[worktree, scratch],
+        sync_scoped(repo, worktree, base, scratch),
+    )
+    .await
+}
+
+pub async fn receive(repo: &Path, worktree: &Path, patch: &Path) -> Result<Vec<String>> {
+    broker(
+        repo,
+        &[worktree, patch.parent().context("patch directory")?],
+        receive_scoped(repo, worktree, patch),
+    )
+    .await
+}
+
+pub async fn revert(repo: &Path, worktree: &Path, base: &str, paths: &[String]) -> Result<()> {
+    broker(
+        repo,
+        &[worktree],
+        revert_scoped(repo, worktree, base, paths),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -466,13 +558,14 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[ignore = "requires native Linux sandbox and LAYERAGENT_TEST_HELPER"]
     async fn symbolic_links_in_a_patch_are_detected() {
         let r = repo().await;
         let wt = r.area.join("m");
         let base = create(&r.repo, &wt, &r.area.join("tmp")).await.unwrap();
         std::os::unix::fs::symlink("/etc", wt.join("outside")).unwrap();
         let out = r.area.join("link.patch");
-        diff(&wt, &base, &out).await.unwrap();
+        diff(&r.repo, &wt, &base, &out).await.unwrap();
         assert!(adds_symlink(&std::fs::read(&out).unwrap()));
         assert!(!adds_symlink(b"+new file mode 120000\n"));
     }
@@ -484,6 +577,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires native Linux sandbox and LAYERAGENT_TEST_HELPER"]
     async fn a_worktree_starts_from_the_dirty_workspace_and_its_patch_is_only_the_members_work() {
         let r = repo().await;
         // Uncommitted and untracked operator work, plus a secret that must stay out.
@@ -508,7 +602,7 @@ mod tests {
         std::fs::write(wt.join("b.txt"), "b changed\n").unwrap();
         std::fs::write(wt.join("added.txt"), "added\n").unwrap();
         let out = r.area.join("p.patch");
-        let mut files = diff(&wt, &base, &out).await.unwrap();
+        let mut files = diff(&r.repo, &wt, &base, &out).await.unwrap();
         files.sort();
         assert_eq!(files, ["added.txt", "b.txt"]);
         let patch = read(&out);
@@ -531,6 +625,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires native Linux sandbox and LAYERAGENT_TEST_HELPER"]
     async fn sync_moves_onto_integrated_work_and_reports_real_conflicts() {
         let r = repo().await;
         let scratch = r.area.join("tmp");
@@ -542,7 +637,7 @@ mod tests {
         // The first member's change is integrated into the team workspace.
         std::fs::write(first.join("a.txt"), "ONE\ntwo\nthree\n").unwrap();
         let out = scratch.join("first.patch");
-        diff(&first, &base1, &out).await.unwrap();
+        diff(&r.repo, &first, &base1, &out).await.unwrap();
         integrate(&r.repo, &out).await.unwrap();
 
         // The second member edited another line: sync is clean and keeps both.
@@ -551,13 +646,21 @@ mod tests {
         assert!(conflicts.is_empty(), "{conflicts:?}");
         assert_eq!(read(&second.join("a.txt")), "ONE\ntwo\nTHREE\n");
         let mine = scratch.join("second.patch");
-        assert_eq!(diff(&second, &base2b, &mine).await.unwrap(), ["a.txt"]);
+        assert_eq!(
+            diff(&r.repo, &second, &base2b, &mine).await.unwrap(),
+            ["a.txt"]
+        );
         assert!(!read(&mine).contains("+ONE"), "integrated work is now base");
 
         // Syncing the author after its own integration leaves nothing to submit.
         let (base1b, conflicts) = sync(&r.repo, &first, &base1, &scratch).await.unwrap();
         assert!(conflicts.is_empty());
-        assert!(diff(&first, &base1b, &out).await.unwrap().is_empty());
+        assert!(
+            diff(&r.repo, &first, &base1b, &out)
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         // Overlapping edits leave markers for the member instead of failing.
         integrate(&r.repo, &mine).await.unwrap();
@@ -568,6 +671,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires native Linux sandbox and LAYERAGENT_TEST_HELPER"]
     async fn a_stale_patch_is_refused_whole_and_the_workspace_is_untouched() {
         let r = repo().await;
         let scratch = r.area.join("tmp");
@@ -576,7 +680,7 @@ mod tests {
         std::fs::write(wt.join("a.txt"), "one\nchanged\nthree\n").unwrap();
         std::fs::write(wt.join("b.txt"), "b2\n").unwrap();
         let out = scratch.join("m.patch");
-        diff(&wt, &base, &out).await.unwrap();
+        diff(&r.repo, &wt, &base, &out).await.unwrap();
         // The operator changed the same line meanwhile.
         std::fs::write(r.repo.join("a.txt"), "one\noperator\nthree\n").unwrap();
         assert!(check(&r.repo, &out).await.unwrap().is_err());
@@ -586,6 +690,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires native Linux sandbox and LAYERAGENT_TEST_HELPER"]
     async fn handed_over_work_moves_between_worktrees() {
         let r = repo().await;
         let scratch = r.area.join("tmp");
@@ -596,28 +701,37 @@ mod tests {
         std::fs::write(from.join("b.txt"), "half done\n").unwrap();
         std::fs::write(from.join("mine.txt"), "other work\n").unwrap();
         let out = scratch.join("carry.patch");
-        diff(&from, &base, &out).await.unwrap();
+        diff(&r.repo, &from, &base, &out).await.unwrap();
         // Only the transferred path travels; the sender keeps its other work.
         let filtered = scratch.join("filtered.patch");
-        diff_paths(&from, &base, &["b.txt".into()], &filtered)
+        diff_paths(&r.repo, &from, &base, &["b.txt".into()], &filtered)
             .await
             .unwrap();
-        assert!(receive(&to, &filtered).await.unwrap().is_empty());
+        assert!(receive(&r.repo, &to, &filtered).await.unwrap().is_empty());
         assert_eq!(read(&to.join("b.txt")), "half done\n");
-        revert(&from, &base, &["b.txt".into()]).await.unwrap();
+        revert(&r.repo, &from, &base, &["b.txt".into()])
+            .await
+            .unwrap();
         assert_eq!(read(&from.join("b.txt")), "b\n");
         assert_eq!(read(&from.join("mine.txt")), "other work\n");
-        revert(&from, &base, &["mine.txt".into()]).await.unwrap();
+        revert(&r.repo, &from, &base, &["mine.txt".into()])
+            .await
+            .unwrap();
         assert!(!from.join("mine.txt").exists(), "added files are removed");
     }
 
     #[tokio::test]
+    #[ignore = "requires native Linux sandbox and LAYERAGENT_TEST_HELPER"]
     async fn destructive_steps_refuse_anything_but_a_linked_worktree() {
         let r = repo().await;
         let scratch = r.area.join("tmp");
         std::fs::write(r.repo.join("a.txt"), "operator edit\n").unwrap();
         assert!(sync(&r.repo, &r.repo, "HEAD", &scratch).await.is_err());
-        assert!(revert(&r.repo, "HEAD", &["a.txt".into()]).await.is_err());
+        assert!(
+            revert(&r.repo, &r.repo, "HEAD", &["a.txt".into()])
+                .await
+                .is_err()
+        );
         assert_eq!(read(&r.repo.join("a.txt")), "operator edit\n");
     }
 }

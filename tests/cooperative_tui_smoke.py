@@ -63,11 +63,21 @@ def main():
             def snapshot():
                 return api('GET', f'/v1/tasks/{task}/team')[1]['team']
 
+            send('/consulta')
+            until(lambda: 'Actividad por miembro' in screen.text())
+            send('¿Qué hace analyst?')
+            until(lambda: 'analyst ·' in screen.text())
+            assert snapshot()['state'] == 'active'
+            os.write(master, b'\x1b')
+            until(lambda: 'Corregir tarea' in screen.text() and 'Consulta de solo lectura' not in screen.text())
+            assert snapshot()['state'] == 'active'
+            send('/mensajes')
+            until(lambda: 'Vista: messages' in screen.text())
             send('/team pause')
             until(lambda: snapshot()['state'] == 'paused')
             server.scenario.release.set()
             until(lambda: not snapshot()['pause_pending'])
-            send('/team message analyst Keep uncertainty visible in the report.')
+            send('/nota analyst Keep uncertainty visible in the report.')
             until(lambda: any(m['sender_kind'] == 'user' for m in api('GET', f'/v1/tasks/{task}/team/messages')[1]['items']))
             send('/team resume')
             until(lambda: snapshot()['state'] == 'terminated')
@@ -82,6 +92,18 @@ def main():
             send('/team members')
             until(lambda: 'analyst' in screen.text() and 'reviewer' in screen.text())
             assert len(api('GET', '/v1/tasks')[1]['tasks']) == 1, 'attach started another task'
+            send('/execution cooperative')
+            send('/build implement the fixture plan')
+            until(lambda: '/build --allow-write' in screen.text())
+            assert len(api('GET', '/v1/tasks')[1]['tasks']) == 1
+            send('')
+            until(lambda: len(api('GET', '/v1/tasks')[1]['tasks']) == 2)
+            build = next(t for t in api('GET', '/v1/tasks')[1]['tasks'] if t['id'] != task)
+            team_path = f"/v1/tasks/{build['id']}/team"
+            until(lambda: api('GET', team_path)[0] == 200)
+            options = api('GET', team_path)[1]['team']['options']
+            assert options['template'] == 'review' and options['scope']['allow_write'], options
+            assert not options.get('godeye', False)
             send('/quit')
             until(lambda: process.poll() is not None, seconds=8)
             assert process.wait(timeout=1) == 0

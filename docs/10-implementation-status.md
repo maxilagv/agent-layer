@@ -1,6 +1,102 @@
+## Continuity and coding qualification increment
+
+Semantic compaction with budget accounting, atomic checkpoint/work-state
+snapshots, complete-block retention and provider affinity is implemented.
+The scoped syntax index covers TypeScript/JavaScript, Python, Rust, Java and C#,
+with confined LSP and explicit managed setup. Independent inventory-app and
+repository-change evaluators distinguish reference validation from live model
+competence. See [continuity and coding qualification](18-work-continuity.md).
+
+Actual checks, skipped paid-provider evaluations and pending human review are
+recorded in [continuity verification](continuity-verification.json) against the
+maintained source fingerprint. Native Chromium, PostgreSQL and language-server
+checks are executed explicitly; their individual results are authoritative.
+Older reports do not certify this increment. No universal production-readiness
+or paid-provider competence is implied by deterministic fixture success.
+
 # 10 · Promise matrix, verification and release gates
 
 > LayerAgent 0.1.0 · Linux development release. Source presence, fixture success and host qualification are separate states.
+
+## Multimodel terminal increment (partial delivery)
+
+The initial interactive launch now offers all five implemented wire protocols,
+custom endpoints, environment credential references and secure key entry. It asks
+for the model identifier, context window and tool support instead of hard-coding
+Anthropic model metadata. This is configuration, not provider certification.
+
+`/model` opens a keyboard-searchable list of configured models; `/model <alias>`
+selects one directly. The existing mascot greeting is retained. Selection is
+stored per session, independently of effort, and restored after reconnect.
+Task admission resolves the selection before checking budgets and connection
+revocation; an explicit task model takes precedence. The active task keeps its
+selected model. The session context report uses the same preference.
+
+The additive `GET/POST /v1/sessions/{id}/model` endpoint enforces principal and
+workspace access. POST accepts `{ "model": "configured-alias" }`; null resets to
+the configured primary. Selection enforces the provider egress policy. Storage
+migration 14 adds the nullable preference and retains the existing pre-migration
+backup behavior.
+
+Verification for this increment is recorded in `model-selection-verification.json`
+against the maintained source fingerprint. It does not certify live providers.
+The remaining planned work is **not implemented**: live model discovery and
+favorites, shared resumable onboarding, ChatGPT subscription execution,
+broader live service qualification, human browser intervention/persistent
+account profiles and the expanded graphical interface. Private library retrieval is covered by the continuity increment above. Existing GodEye and skill
+capabilities retain their previously documented verification boundaries.
+
+## External MCP connection increment
+
+The [external MCP guide](17-mcp-connections.md) describes the implemented CLI
+connection lifecycle, confined offline stdio and bounded Streamable HTTP,
+project/principal grants, reviewed catalogs, tools/resources/prompts, environment
+or OS-keyring bearer credentials and failure without mutation replay. The
+project-files broker is unchanged. Remote connections explicitly trust the
+service account authority; tool annotations do not confine a remote service.
+
+Verification outcomes are in `mcp-verification.json` for the maintained source
+fingerprint. Native stdio qualification is separate from HTTP/protocol fixtures.
+Networked stdio, resource templates, sampling,
+elicitation, asynchronous tasks and live GitHub/vendor certification remain
+unimplemented or unverified. This increment does not establish compatibility with
+all MCP servers or implement browser/account intervention.
+
+## MCP OAuth and account qualification increment
+
+HTTP MCP now supports protected-resource discovery, OAuth/OIDC issuer discovery,
+PKCE S256 browser authorization, issuer/state validation, registered clients,
+public Dynamic Client Registration and existing Client ID Metadata Documents.
+Tokens are stored in the OS keyring with endpoint/project/principal binding.
+Refresh happens before MCP dispatch, with cross-process coordination, rotating
+refresh-token preservation and definitive rejection cleanup. Logout disables the
+connection; a new login requires authenticated catalog review. Discovery/token
+requests are bounded, reject redirects/private DNS targets and never inherit
+proxy settings. Session refresh uses its pinned authority rather than trusting
+changed metadata. The transport advertises its implemented 2025-11-25 lifecycle.
+
+`mcp-oauth-verification.json` records current fixture, real-keyring, native and
+account-check outcomes against the maintained source fingerprint. GitHub's
+account probe uses the existing GitHub CLI login and `get_me`, through runtime
+approval and a local model fixture. This does not certify a new GitHub OAuth app
+registration. Atlassian publishes discovery/DCR metadata; actual account access
+requires operator browser authorization and is recorded independently. No account
+content or token is included in the reports. Public metadata discovery, provider
+consent, authenticated catalog discovery and successful tool execution are
+separate evidence levels. Multiple issuers, OAuth device/client-credentials flows
+and automatic scope escalation are not enabled by this MCP increment.
+
+## Interactive launch work in progress
+
+The CLI now checks for a terminal, offers provider configuration on an empty
+default home, and lists existing sessions for the selected workspace before
+opening the TUI. An empty project starts a new session directly. Credentials are
+entered without echo and stored using persistent Linux Secret Service.
+`scripts/install_local.sh` builds and installs the CLI in the user binary directory.
+These changes are not yet release-qualified: resumable onboarding, active-task
+reattachment, richer session summaries and live Anthropic/team acceptance remain
+pending. The package version remains unchanged until the 0.0.1 gates pass.
+Current check outcomes must be read from the fingerprinted verification report.
 
 ## Cooperative terminal execution
 
@@ -122,7 +218,7 @@ provider's minimum cacheable size, cache lifetime and prefix stability.
 ## Skill catalogs, guides and skill search
 
 - **Quarantine.** `layeragent skills import` (a directory, or an `https` Git
-  repository cloned without history and without credentials in the URL)
+  repository pinned to an operator-reviewed commit and without credentials in the URL)
   copies every `SKILL.md` directory it finds into `skill-quarantine`, refusing
   symlinks, secret-looking paths, oversize files or skills, more than 200
   files and text with detected credentials, without execute bits, with a
@@ -131,14 +227,14 @@ provider's minimum cacheable size, cache lifetime and prefix stability.
   discovered or offered.
 - **Reviewed skills.** `accept` moves a skill into the registry with a review
   record of its hash; discovery marks it `reviewed`, distinct from `verified`
-  by fixtures, and stops marking it when its files change. Records of a skill
+  by fixtures, and omits it when its files change. Records of a skill
   are not part of its hash. Extra frontmatter keys are ignored, and a
   `SKILL.md` with Windows line endings reads like any other (a Windows CI
   checkout first showed every shipped skill refused).
 - **Guides.** `skill_draft` without fixtures quarantines the draft instead of
   staging it; `skill_verify` refuses it and names the operator's command.
 - **Search.** `skill_search` ranks active skills by words in the name,
-  description and body, and lists matching quarantined ones as waiting.
+  description and body; quarantined skills are excluded.
 - **Starter catalog.** `examples/skills` ships six guides: project kickoff,
   stack choice, cost control, cinematic web, three.js 3D (with optional
   Blender in background mode) and storefront.
@@ -233,6 +329,41 @@ budget refused without prices or when not positive, a stored budget and its
 usage report, and a team ceiling lowered to the budget; CLI and TUI tests
 cover the options, `/budget` and the report rendering. Scripted models do not
 show that a real model reacts well to its notices or delegates sensibly.
+
+## GodEye audit and approved attack increment
+
+The opt-in [GodEye workflow](20-godeye-audit-attack.md) adds static audit,
+coordinator-authored concrete plans, a different reviewer/verifier's decision,
+safe-boundary approval waiting, and automatic continuation only after an
+authenticated operator approves the exact plan id and digest. Ordinary teams
+retain their existing behavior. CLI entry points are `godeye audit`, `status`,
+`attack`, `reject` and `stop`; the scoped API is
+`GET/POST /v1/tasks/{id}/team/godeye`. Migration 018 stores workflow and plans.
+
+The runtime withholds execution and writes before approval and rechecks after
+per-tool approval, binding generated execution calls to their workflow revision.
+Plan replacement, source changes before approval, rejection
+and restart invalidate authority. Revocation applies at operation boundaries;
+already-running effects are not rolled back. Existing policy, confinement and
+budgets remain mandatory. Resource labels constrain plan selection; they do not
+themselves create an OS/network boundary or certify external authorization.
+Source fingerprints cover the bounded local workspace, with the existing
+exclusions, rather than remote targets. Approved attack source changes do not
+automatically revoke authorization.
+
+The communication bridge now exposes bounded, peer-filtered inbox/outbox
+recovery with delivery receipts through `team_conversation`. Linked peer replies
+must come from an original recipient and return to the sender; arbitrary peers
+cannot manufacture a response that closes somebody else's question.
+Every normal member request carries runtime identity outside compactable history;
+the loopback scenarios explicitly compact history while replacing a plan.
+
+Actual formatting, Clippy, workspace, concurrency/rollback, loopback CLI/API,
+authentication and explicit native confinement outcomes are recorded against the
+maintained source fingerprint in `godeye-verification.json`. The report records
+blocked and skipped checks separately. Paid providers and external targets are
+not exercised; deterministic team behavior does not certify model competence,
+independent human reasoning, exploit effectiveness or complete audit coverage.
 
 ## Godeye team bus, first increment
 
@@ -743,7 +874,7 @@ this mapping (see [extended thinking](https://platform.claude.com/docs/en/build-
 
 Still pending: semantic compaction with fully charged usage, complete memory and
 context controls, agent mailboxes and `/bridge`, secure remote skill acquisition
-and `/ilustration`, general confined MCP transports, argument completion, CLI run
+and `/ilustration`, networked stdio, argument completion, CLI run
 flags and real-provider quality qualification. Existing MCP confinement restrictions
 remain in place. No native confinement or live-provider pass is implied by these
 terminal changes.
@@ -826,7 +957,7 @@ they are not counted as passes without their explicit qualification run.
 | Web surface | Loopback-only binding, one-time code, HttpOnly session, CSRF, Host and Origin validation, CSP, server-side authorization | Local operator only. Remote access and multiple accounts are out of scope. |
 | Frontend | Shared React, TypeScript and Vite application for web and desktop | Node 22 build and 10 fixture tests pass; a clean-VM end-to-end run is still required. |
 | Desktop | Tauri shell over the daemon socket with bounded commands | Bridge sources pass the stub type-check and 9 unit tests; the Tauri packages are not installed here, so no window or `.deb` was built. |
-| MCP | Application-owned project-files service with tools and resources; exact grants, reviewed catalog and descriptor/Landlock enforcement | Arbitrary HTTP/stdio integrations fail closed pending verified adapters. Resource templates, prompts and notifications are not advertised. |
+| MCP | Project-files broker plus reviewed external tools/resources/prompts over confined offline stdio or bounded HTTP; see [connection guide](17-mcp-connections.md) | Remote authority is trusted at account scope. OAuth discovery/PKCE/keyring/refresh implemented; see the OAuth verification report for account checks. Networked stdio, resource templates, sampling and elicitation remain unavailable. |
 | Remote execution | mTLS pairing, signed age-encrypted jobs, PostgreSQL assignments, lease/generation fencing, local receipts, CLI/TUI, scratch agent execution and checkpoint recovery | Disposable-PostgreSQL/TLS smoke and delegated Linux native tests are explicit qualification steps. Distinct-UID production deployment, independent-host partitions and sustained load remain deployment gates. |
 | Providers | Five adapters, fallback, OAuth/keyring, privacy policy and credential registration | MiniMax through Vercel AI Gateway has a real opt-in streaming/restart/tool check. Other provider routes and OAuth still need their own live qualification before being advertised as verified. |
 | Plaintext handling | Typed/native copy sanitization, bounded stream redaction, sanitized durable text | Supported patterns and registered values only; binary/OCR/encoded secrets and historical exports are not covered. |
@@ -889,3 +1020,125 @@ Browser live tests require the CLI helper path and may download Chromium. Provid
 ## Historical measurements
 
 Existing benchmark JSON files are historical synthetic measurements. They must not be presented as current-binary results without a new source/binary pairing. No universal 2 ms memory target, sub-10 ms confinement claim or comparative superiority is certified.
+
+
+## Security hardening increment
+
+The current changes cover confined broker Git, approval classes and reviewed
+commit snapshots, web asset/session isolation, webhook secret validation,
+operator-reviewed persistent instructions, cross-tenant revocation, proxy and
+syscall restrictions, descriptor-relative repository reads, authenticated backups
+and release/deployment hygiene. [Upgrade notes](19-security-hardening.md) describe
+compatibility changes and residual boundaries.
+
+Previous continuity and release evidence predates this increment. It must not be
+used to assert that the edited source has passed security qualification. Exact
+command outcomes are recorded separately against the current source fingerprint.
+The desktop check is blocked on missing GTK/GIO/WebKit development packages;
+the restricted distribution AppArmor profile and real external-account consent
+are separate deployment qualifications. No publication, release signature or
+production readiness certification is implied by these local changes.
+
+The follow-up revision closes additional boundaries in broker Git metadata,
+planning dispatch, browser approval identity, malformed payload handling, turn
+cleanup, remote lease acknowledgements and authenticated transport admission.
+It adds explicit artifact retention and bounds redaction/framing/diff work. The
+earlier security results do not qualify these edits: new native Git, hostile
+planning, browser, quarantine-overflow and remote regression checks must be
+recorded against their own maintained-source fingerprint. Submodule indexes
+remain unsupported by broker Git. Deployment and real-account qualifications
+listed above are still separate gates.
+
+## Third hardening revision
+
+This revision closes the third round of adversarial findings. Behavior changes:
+
+- **Workspace evidence.** Change inventories never drop an existing path.
+  Hardlinked files are hashed and flagged `hardlinked`, with text withheld from
+  the diff. Existing files that cannot be read are reported `unreadable` with a
+  reason, never `deleted`. Symlinks and special files are tracked by type.
+  Non-UTF-8 names and control characters use Git-style C quoting, including in
+  diff headers. Up to 64 skipped paths are listed by name. File tools still
+  refuse hardlink aliases; only the inventory observes them. Receipt digests now
+  cover raw path bytes and entry types, so existing snapshots show one change.
+- **Prompt boundaries.** Nested instruction files are listed as a JSON array in a
+  lower-trust user block, not in the system message; unprintable or over-long
+  paths are only counted. Model-written memory and compaction checkpoints are
+  labelled as model-written. A redacted operator prompt emits `prompt_redacted`.
+- **Tool dispatch.** Unknown tools, invalid or non-object arguments, failures to
+  build an approval context and approval targets changed after approval become
+  tool errors with a `tool_rejected` event; nothing executes. Policy revision
+  changes, cancellation, budget, storage and provider errors remain fatal. File
+  tools refuse non-regular files without blocking and return clean errors.
+- **Untrusted provenance.** Spilled results keep `untrusted`, `origin` and web
+  content labels; `artifact_read` labels every fragment with stored provenance.
+- **Redaction.** Coverage extends to URL userinfo, strong key names at any
+  length, quoted values, `Authorization` with any scheme, cookies, Digest,
+  command-line passwords, YAML block values and more token prefixes. Code-shaped
+  values and non-secret names are no longer masked. Secret-shaped call
+  identifiers are replaced by stable placeholders that keep calls and results
+  paired.
+- **Resources.** Aggregate limits are on by default (see
+  [configuration](11-configuration-and-operations.md)). Core dumps cannot reach
+  host handlers. Guard audits handle any directory depth. Terminals have
+  per-owner and global quotas and free exited entries.
+- **Network.** The proxy's plain HTTP path is port 80 only with one framed
+  request per connection, and control bytes in targets are rejected. The TCP
+  gateway serves HTTP/1 with at most 512 connections and a 10 second header and
+  idle timeout. `/mcp` runs may last up to four hours. Daemon shutdown forces
+  exit after a 30 second grace period.
+- **MCP.** Tool schemas are bounded (64 KiB, depth 32, 10,000 expanded nodes, no
+  reference cycles, nested `$id` or dynamic references) at review and call time;
+  validation runs off the async executor. Recursive tool schemas are therefore
+  refused. MCP URLs must already be in normalized form. The OAuth callback
+  serves connections concurrently, and replaced OAuth identities are removed
+  from the credential store.
+- **Teams.** Member names match `[A-Za-z0-9._-]{1,64}` and cannot look like an
+  identifier. A failed or exhausted member is retired alone: its work returns to
+  the coordinator. A team without a coordinator blocks instead of waiting.
+  Assigned work wakes its member once per change. Members cannot resolve the
+  operator's instruction. Leaving an attack phase closes that phase's terminals
+  and browsers. Failed members keep path claims and submitted patches until the
+  operator retires them.
+- **Persistence.** Skill hashes (version 2) cover nested record-named files and
+  executable bits; skills relying on either need a new review. Drafts and
+  imports refuse non-portable, control-character and credential-shaped names and
+  non-regular files. Backups name offending paths and never fail on excluded
+  ones; retention counts only real archives; staging directories are private
+  and swept. Artifacts are rehashed on read. An empty `state.db`, a missing audit
+  key with fingerprinted rows, stored `system` history rows and world-writable
+  configuration are refused. `backup verify` runs the same checks as restore.
+- **CLI.** `run` and `resume` exit non-zero on blocked, failed or cancelled
+  tasks. Non-UTF-8 arguments produce usage errors and broken pipes exit quietly.
+
+Recorded outcomes on Linux x86_64 for this revision: formatting and
+warning-free workspace Clippy pass; 470 workspace tests pass with 36 ignored;
+the ignored native suites pass with the built helper (Linux sandbox, CLI native,
+PTY, Git, quarantine, aggregate limits and four real-Chromium tests); the native
+runner passes 12 of 12 through a delegated user service. The remote PostgreSQL
+queue test was not run because no disposable database was configured. Desktop,
+restricted AppArmor deployment and real-account OAuth remain separate gates.
+
+## Cooperative consultation panel
+
+The terminal command `/team consult` summarizes the latest operator snapshot locally. Plain-text questions in the open panel return recorded activity locally and can select a member by name or ID. Its coverage is limited to reported member state and recent records. Local checks are recorded in the [consultation verification report](consultation-verification.json). See the [operator workflow](20-godeye-audit-attack.md).
+
+The terminal labels the input action and exposes Spanish shortcuts for the team panel, conversation, consultation and ordinary notes. Escape dismisses an open consultation while the team continues. See the [terminal verification record](terminal-usability-verification.json).
+
+## Construction task tracking
+
+The terminal follows planning and build turns from submission through completion.
+Entering another planning or build command while busy retains it as an editable
+draft for the operator. Planning still selects delegated execution when the
+session is configured for cooperative work. Cooperative builds use the review template and the existing isolated worktree and patch approval flow after explicit `/build --allow-write`. Check coverage is recorded in the
+[construction verification report](construction-verification.json).
+
+## Main branch consolidation
+
+This source consolidates security hardening, external MCP and OAuth integration,
+session continuity, code tooling, GodEye review and execution, and terminal
+construction controls. The [main branch verification record](main-verification.json)
+records the maintained source fingerprint and actual local checks for this commit.
+Local audit dossiers contain findings pending operator review and remain private.
+Live provider quality, remaining audit remediation and desktop dependency
+qualification require their own evidence before market release.

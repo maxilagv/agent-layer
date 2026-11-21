@@ -6,6 +6,38 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 impl Storage {
+    pub async fn session_model(&self, id: &str, principal: &str) -> Result<Option<String>> {
+        let (id, principal) = (id.to_owned(), principal.to_owned());
+        self.read(move |db| {
+            Ok(db.query_row(
+                "SELECT selected_model FROM sessions WHERE id=?1 AND principal=?2",
+                params![id, principal],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+    }
+
+    pub async fn set_session_model(
+        &self,
+        id: &str,
+        principal: &str,
+        model: Option<String>,
+    ) -> Result<()> {
+        let (id, principal) = (id.to_owned(), principal.to_owned());
+        self.write(move |db| {
+            ensure!(
+                db.execute(
+                    "UPDATE sessions SET selected_model=?3 WHERE id=?1 AND principal=?2",
+                    params![id, principal, model]
+                )? == 1,
+                "session not found or inaccessible"
+            );
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn session_preferences(
         &self,
         id: &str,
@@ -64,7 +96,7 @@ impl Storage {
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             rows.into_iter()
-                .map(|(seq, body)| Ok((seq, serde_json::from_str(&body)?)))
+                .map(|(seq, body)| Ok((seq, crate::stored_message(&body)?)))
                 .collect()
         })
         .await
@@ -74,14 +106,14 @@ impl Storage {
         let session = session.to_string();
         self.read(move |db| {
             let row = db.query_row(
-                "SELECT id,session_id,through_seq,summary,kind,model,usage,history_sha256,created_at FROM context_checkpoints WHERE session_id=?1 ORDER BY through_seq DESC LIMIT 1",
+                "SELECT id,session_id,through_seq,summary,kind,model,usage,history_sha256,created_at,work_state FROM context_checkpoints WHERE session_id=?1 ORDER BY through_seq DESC LIMIT 1",
                 [&session],
                 |row| Ok(json!({
                     "id":row.get::<_,String>(0)?,"session_id":row.get::<_,String>(1)?,
                     "through_seq":row.get::<_,i64>(2)?,"summary":row.get::<_,String>(3)?,
                     "kind":row.get::<_,String>(4)?,"model":row.get::<_,Option<String>>(5)?,
                     "usage":serde_json::from_str::<Value>(&row.get::<_,String>(6)?).unwrap_or(Value::Null),
-                    "history_sha256":row.get::<_,String>(7)?,"created_at":row.get::<_,i64>(8)?
+                    "history_sha256":row.get::<_,String>(7)?,"created_at":row.get::<_,i64>(8)?,"work_state":serde_json::from_str::<Value>(&row.get::<_,String>(9)?).unwrap_or(Value::Null)
                 })),
             ).optional()?;
             Ok(row)
@@ -96,6 +128,20 @@ impl Storage {
         kind: &str,
         model: Option<&str>,
         usage: &Value,
+    ) -> Result<Value> {
+        self.save_checkpoint_with_state(session, through_seq, summary, kind, model, usage, None)
+            .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn save_checkpoint_with_state(
+        &self,
+        session: &str,
+        through_seq: i64,
+        summary: &str,
+        kind: &str,
+        model: Option<&str>,
+        usage: &Value,
+        state: Option<&crate::WorkState>,
     ) -> Result<Value> {
         ensure!(
             through_seq > 0 && !summary.trim().is_empty() && summary.len() <= 262_144,
@@ -122,13 +168,19 @@ impl Storage {
         {
             return Ok(existing);
         }
-        let checkpoint = json!({"id":new_id(),"session_id":session,"through_seq":through_seq,"summary":layeragent_protocol::redact::redact_text(summary),"kind":kind,"model":model,"usage":usage,"history_sha256":history_sha256,"created_at":now_ms()});
+        let checkpoint = json!({"id":new_id(),"session_id":session,"through_seq":through_seq,"summary":layeragent_protocol::redact::redact_text(summary),"kind":kind,"model":model,"usage":usage,"history_sha256":history_sha256,"created_at":now_ms(),"work_state":state});
         let stored = checkpoint.clone();
         self.write(move |db| {
-            db.execute(
-                "INSERT OR IGNORE INTO context_checkpoints(id,session_id,through_seq,summary,kind,model,usage,history_sha256,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-                params![stored["id"].as_str(),stored["session_id"].as_str(),stored["through_seq"].as_i64(),stored["summary"].as_str(),stored["kind"].as_str(),stored["model"].as_str(),stored["usage"].to_string(),stored["history_sha256"].as_str(),stored["created_at"].as_i64()],
+            let tx=db.transaction()?;
+            if let Some(expected)=stored["work_state"]["revision"].as_i64() {
+                let actual:i64=tx.query_row("SELECT COALESCE(MAX(revision),0) FROM work_state_revisions WHERE session_id=?1",[stored["session_id"].as_str()],|r|r.get(0))?;
+                ensure!(actual==expected,"work state changed during compaction; checkpoint not committed");
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO context_checkpoints(id,session_id,through_seq,summary,kind,model,usage,history_sha256,created_at,work_state) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![stored["id"].as_str(),stored["session_id"].as_str(),stored["through_seq"].as_i64(),stored["summary"].as_str(),stored["kind"].as_str(),stored["model"].as_str(),stored["usage"].to_string(),stored["history_sha256"].as_str(),stored["created_at"].as_i64(),stored["work_state"].to_string()],
             )?;
+            tx.commit()?;
             Ok(())
         }).await?;
         Ok(checkpoint)
@@ -206,6 +258,41 @@ impl Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn model_selection_is_persistent_scoped_and_independent_of_effort() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let storage = Storage::open(dir.path(), "test")?;
+        let session = storage.create_session("alice", dir.path()).await?;
+        assert_eq!(storage.session_model(&session.id, "alice").await?, None);
+        storage
+            .set_session_model(&session.id, "alice", Some("local".into()))
+            .await?;
+        storage
+            .set_session_preferences(&session.id, "alice", SessionPreferences::default())
+            .await?;
+        assert!(storage.session_model(&session.id, "bob").await.is_err());
+        assert!(
+            storage
+                .set_session_model(&session.id, "bob", None)
+                .await
+                .is_err()
+        );
+        drop(storage);
+        let reopened = Storage::open(dir.path(), "test")?;
+        assert_eq!(
+            reopened
+                .session_model(&session.id, "alice")
+                .await?
+                .as_deref(),
+            Some("local")
+        );
+        reopened
+            .set_session_model(&session.id, "alice", None)
+            .await?;
+        assert_eq!(reopened.session_model(&session.id, "alice").await?, None);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn checkpoints_preserve_history_and_preferences_are_scoped() -> Result<()> {
         let dir = tempfile::tempdir()?;

@@ -738,7 +738,7 @@ fn status_line(app: &App, f: &mut Frame, area: Rect) {
             WHITE,
         ));
         spans.push(Span::styled(
-            format!("  {}s · Esc cancela", (app.clock - app.busy_since) as u32),
+            format!("  {}s", (app.clock - app.busy_since) as u32),
             dim(),
         ));
     } else {
@@ -784,8 +784,10 @@ fn prompt_box(app: &App, f: &mut Frame, area: Rect) {
     if input.is_empty() {
         let hint = if waiting {
             "Responde con S/Y para permitir o N para denegar"
+        } else if app.team_visible && app.team_resource == "consult" {
+            "Preguntá, por ejemplo: ¿qué hace analyst?"
         } else if app.is_busy() {
-            "Puedes ir escribiendo mientras trabaja…"
+            "Escribí una corrección para la tarea en curso…"
         } else {
             "Escribe tu mensaje…"
         };
@@ -796,6 +798,15 @@ fn prompt_box(app: &App, f: &mut Frame, area: Rect) {
     f.render_widget(
         Paragraph::new(Line::from(spans)).block(
             Block::bordered()
+                .title(if waiting {
+                    " Aprobar acción "
+                } else if app.team_visible && app.team_resource == "consult" {
+                    " Consulta de solo lectura "
+                } else if app.is_busy() {
+                    " Corregir tarea "
+                } else {
+                    " Nuevo mensaje "
+                })
                 .border_type(BorderType::Rounded)
                 .border_style(border),
         ),
@@ -887,18 +898,26 @@ fn chat(app: &mut App, f: &mut Frame, area: Rect, size: Layout3) {
     prompt_box(app, f, parts[1]);
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            "Enter envía · Esc cancela · RePág/AvPág desplaza · /help ayuda",
+            if app.team_visible && app.team_resource == "consult" && app.approval.is_none() {
+                "Enter consulta · Esc cierra la consulta · /mensajes ver conversación"
+            } else if app.team_visible {
+                "/consulta estado · /mensajes conversación · /nota MIEMBRO TEXTO"
+            } else if app.is_busy() {
+                "Enter corrige · Esc cancela la tarea · /ayuda"
+            } else {
+                "Enter envía · /equipo abre el panel · /ayuda"
+            },
             fg(FAINT),
         ))),
         parts[2],
     );
 }
 
-fn safe_text(text: &str) -> String {
+pub(crate) fn safe_text(text: &str) -> String {
     text.chars()
         .flat_map(|ch| {
             if (ch.is_control() && ch != '\n' && ch != '\t')
-                || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}'..='\u{200f}' | '\u{feff}' | '\u{061c}')
             {
                 ch.escape_unicode().collect::<Vec<_>>()
             } else {
@@ -971,7 +990,11 @@ fn team_panel(app: &mut App, f: &mut Frame, area: Rect) {
     if team["pause_pending"] == true {
         rows.push("Pausa pendiente: terminando operaciones activas".into());
     }
-    if let Some(notice) = &app.team_notice {
+    if app.team_resource == "consult"
+        && let Some(notice) = &app.team_notice
+    {
+        rows.extend(notice.lines().map(String::from));
+    } else if let Some(notice) = &app.team_notice {
         // Keep action feedback visible without pushing the selected result below
         // the fold. The complete notice remains in the conversation timeline.
         let single_line = safe_text(notice)
@@ -988,6 +1011,58 @@ fn team_panel(app: &mut App, f: &mut Frame, area: Rect) {
     } else {
         &app.team_resource
     };
+    if resource == "consult" {
+        if let Some(phase) = team["godeye"]["phase"].as_str() {
+            rows.push(format!("Fase GodEye: {phase}"));
+        }
+        rows.push("Actividad por miembro".into());
+        for member in team["members"].as_array().into_iter().flatten() {
+            let state = member["operator_hold"]
+                .as_str()
+                .or(member["state"].as_str())
+                .unwrap_or("?");
+            rows.push(format!("{} · {state}", member_name(&member["id"])));
+            if let Some(reason) = member["reason"].as_str() {
+                rows.push(reason.into());
+            }
+        }
+        rows.push("Objeciones abiertas o inconclusas recientes".into());
+        if let Some(items) = value["objections"].as_array() {
+            let mut pending = items
+                .iter()
+                .filter(|item| item["state"] == "open" || item["state"] == "inconclusive")
+                .peekable();
+            if pending.peek().is_none() {
+                rows.push("Ninguna registrada.".into());
+            }
+            for item in pending {
+                rows.push(format!(
+                    "Hallazgo {} · {} · {}",
+                    item["finding_id"].as_str().unwrap_or("?"),
+                    item["state"].as_str().unwrap_or("?"),
+                    item["claim"].as_str().unwrap_or("?")
+                ));
+                rows.push(format!(
+                    "Falta comprobar: {}",
+                    item["check_required"].as_str().unwrap_or("?")
+                ));
+            }
+        } else {
+            rows.push("Esperando datos del equipo.".into());
+        }
+        rows.push("Trabajo registrado".into());
+        for item in value["work"].as_array().into_iter().flatten() {
+            rows.push(format!(
+                "{} · {} · {}",
+                item["title"].as_str().unwrap_or("?"),
+                item["state"].as_str().unwrap_or("?"),
+                item["assignee"]
+                    .as_str()
+                    .map(|_| member_name(&item["assignee"]))
+                    .unwrap_or_else(|| "sin asignar".into())
+            ));
+        }
+    }
     let items = if resource == "members" {
         team["members"].as_array()
     } else {
@@ -1222,7 +1297,7 @@ fn approval_modal(app: &mut App, f: &mut Frame, area: Rect) {
         format!("LayerAgent · {}", a.tool)
     };
     f.render_widget(
-        Paragraph::new(truncate(&heading, width)).style(fg(AMBER)),
+        Paragraph::new(truncate(&safe_text(&heading), width)).style(fg(AMBER)),
         Rect::new(inner.x, inner.y, inner.width, 1),
     );
     let detail_area = Rect::new(inner.x, inner.y + 1, inner.width, viewport as u16);
@@ -1275,15 +1350,19 @@ fn help_modal(f: &mut Frame, area: Rect) {
     };
     let lines = vec![
         Line::raw(""),
-        row("Enter", "Enviar el mensaje"),
-        row("Esc", "Cancelar lo que el agente hace"),
+        row("Enter", "Confirmar lo indicado en el campo de texto"),
+        row(
+            "Esc",
+            "Cerrar ayuda o consulta. En trabajo activo, cancelar",
+        ),
         row("↑ / ↓", "Mensajes anteriores"),
         row("RePág / AvPág", "Desplazar la conversación"),
         row("Ctrl+C", "Cancelar, o salir si no hay trabajo"),
     ];
     let mut lines = lines;
     for command in crate::commands::COMMANDS {
-        lines.push(row(command.name, command.help));
+        let label = command.aliases.first().copied().unwrap_or(command.name);
+        lines.push(row(label, command.help));
     }
     lines.push(Line::from(Span::styled(
         "  Tab completa · Esc cierra",
@@ -1315,6 +1394,50 @@ pub fn draw(app: &mut App, f: &mut Frame) {
     }
     if app.help {
         help_modal(f, area);
+    }
+    if let Some(picker) = &app.model_picker {
+        let width = area.width.min(86);
+        let height = area.height.min(18);
+        let panel = Rect::new(
+            area.x + (area.width - width) / 2,
+            area.y + (area.height - height) / 2,
+            width,
+            height,
+        );
+        f.render_widget(Clear, panel);
+        let mut lines = vec![
+            Line::from(format!("🔍 Buscar modelo: {}", safe_text(&picker.query))),
+            Line::from("↑/↓ elegir · Enter guardar · Esc volver"),
+        ];
+        if let Some(notice) = &picker.notice {
+            lines.push(Line::styled(safe_text(notice), fg(RED)));
+        }
+        let rows = picker.filtered();
+        if rows.is_empty() {
+            lines.push(Line::from(
+                "Sin resultados. Configurá modelos con layeragent setup.",
+            ));
+        }
+        let capacity = height.saturating_sub(if picker.notice.is_some() { 6 } else { 5 }) as usize;
+        let offset = picker.selected.saturating_sub(capacity.saturating_sub(1));
+        for (index, (alias, label)) in rows.iter().enumerate().skip(offset).take(capacity) {
+            let text = safe_text(&format!(
+                "{} {alias} · {label}",
+                if index == picker.selected { ">" } else { " " }
+            ));
+            lines.push(Line::styled(
+                text,
+                if index == picker.selected {
+                    bold(ACCENT_LIGHT)
+                } else {
+                    fg(TEXT)
+                },
+            ));
+        }
+        f.render_widget(
+            Paragraph::new(lines).block(Block::bordered().title(" Modelos configurados · /model ")),
+            panel,
+        );
     }
     approval_modal(app, f, area);
 }
@@ -1503,6 +1626,9 @@ mod tests {
         assert_eq!(a.approval.as_ref().expect("pending approval").scroll, 0);
         a.on_key(Key::End);
         render(&mut a, 80, 20);
+        assert_eq!(a.on_key(Key::Char('y')), crate::app::Action::None);
+        a.approval.as_mut().expect("pending approval").displayed_at =
+            std::time::Instant::now() - std::time::Duration::from_secs(1);
         assert!(matches!(
             a.on_key(Key::Char('y')),
             crate::app::Action::Approve { allow: true, .. }
@@ -1591,6 +1717,30 @@ mod tests {
             }
             assert_eq!(a.team_scroll, 0);
         }
+    }
+
+    #[test]
+    fn consultation_shows_the_outstanding_check_for_a_finding() {
+        let mut a = app();
+        a.on_event(&json!({"kind":"team_snapshot","data":{
+            "team":{"task_id":"fixture","godeye":{"phase":"audit"}},
+            "work":[{"title":"Review policy","state":"working"}],
+            "objections":[
+                {"finding_id":"finding-a","state":"open","check_required":"Inspect control","resolved_at":null},
+                {"finding_id":"finding-b","state":"superseded","check_required":"Old control","resolved_at":42}
+            ]
+        }}));
+        a.team_resource = "consult".into();
+        let rendered = render(&mut a, 180, 60);
+        for needle in [
+            "Fase GodEye: audit",
+            "finding-a",
+            "Inspect control",
+            "Review policy",
+        ] {
+            assert!(rendered.contains(needle), "{rendered}");
+        }
+        assert!(!rendered.contains("Old control"));
     }
 
     #[test]

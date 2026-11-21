@@ -4,12 +4,19 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+ProtectClock=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+RestrictRealtime=true
+LockPersonality=true
 Type=simple
 # Create a distinct unprivileged Linux account for each project boundary.
 User=layeragent-%i
 Group=layeragent-%i
 ExecStart=/usr/local/bin/layeragent remote runner --config /var/lib/layeragent-remote/runners/%i/runner.json
 EnvironmentFile=-/var/lib/layeragent-remote/runners/%i/runner.env
+ExecStartPre=-/usr/bin/chmod 600 /var/lib/layeragent-remote/runners/%i/runner.env
 Restart=on-failure
 RestartSec=5
 KillSignal=SIGINT

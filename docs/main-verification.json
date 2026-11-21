@@ -1,0 +1,39 @@
+{
+  "algorithm": "sha256-length-path-length-content-v2",
+  "source_sha256": "2c298e0f898956c50c51ee92b0738045f9fc6d486da6ee2869ffbbaabbab0365",
+  "input_count": 371,
+  "utc": "2026-11-21T16:40:46.727212+00:00",
+  "scope": "Main branch consolidation on Linux",
+  "checks": {
+    "format": "passed",
+    "workspace_clippy_all_targets_deny_warnings": "passed",
+    "workspace_unit_and_integration_tests": {
+      "passed": 469,
+      "ignored": 36
+    },
+    "workspace_doctests": {
+      "status": "passed_on_retry",
+      "initial_failure": "E0463 dependency artifact resolution for layeragent_tools"
+    },
+    "frontend_tests": {
+      "passed": 12
+    },
+    "frontend_build": "passed",
+    "cli_build": "passed",
+    "release_hygiene": "passed",
+    "system_loopback": "passed",
+    "authentication_loopback": "passed",
+    "cooperative_terminal": "passed",
+    "godeye_loopback_scenarios": "passed",
+    "native_confinement_user_service": {
+      "passed": 12,
+      "filtered": 5
+    }
+  },
+  "boundaries": [
+    "Ignored tests retain their individual host or external-service prerequisites",
+    "Scripted-provider checks do not measure live-model quality",
+    "Private audit findings and desktop dependency qualification remain under operator review",
+    "No release artifact signed or published"
+  ]
+}

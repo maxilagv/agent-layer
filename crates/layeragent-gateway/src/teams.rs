@@ -49,6 +49,50 @@ fn mutable(identity: &Identity) -> ApiResult<()> {
     }
 }
 
+pub(super) async fn godeye(
+    State(s): State<ApiState>,
+    axum::Extension(identity): axum::Extension<Identity>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let task = task(&s, &identity, &id).await?;
+    let status = s
+        .engine
+        .store(&identity.scope)
+        .await?
+        .godeye_status(
+            task.team_id
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("team missing"))?,
+        )
+        .await?
+        .ok_or_else(|| ApiError::not_found(anyhow::anyhow!("GodEye is not enabled")))?;
+    Ok(Json(status))
+}
+
+pub(super) async fn godeye_command(
+    State(s): State<ApiState>,
+    axum::Extension(identity): axum::Extension<Identity>,
+    Path(id): Path<String>,
+    Json(input): Json<layeragent_protocol::GodeyeCommand>,
+) -> ApiResult<Json<Value>> {
+    mutable(&identity)?;
+    task(&s, &identity, &id).await?;
+    if input.action == layeragent_protocol::GodeyeAction::Attack {
+        s.engine.godeye_refresh_source(&identity.scope, &id).await?;
+        if identity.authority.is_cancelled() {
+            return Err(anyhow::anyhow!("authority changed; reconnect").into());
+        }
+    }
+    let result = s
+        .engine
+        .store(&identity.scope)
+        .await?
+        .godeye_command(&identity.scope, &id, input)
+        .await
+        .map_err(conflict)?;
+    Ok(Json(result))
+}
+
 pub(super) async fn snapshot(
     State(s): State<ApiState>,
     axum::Extension(identity): axum::Extension<Identity>,
@@ -208,7 +252,7 @@ pub(super) async fn command(
             .map(|jobs| jobs.contains_key(&id))
             .unwrap_or(true);
         if !running {
-            super::tasks::start(&s, &identity, &task, None);
+            super::tasks::start(&s, &identity, &task, None)?;
         }
     }
     Ok(Json(result))

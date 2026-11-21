@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Loopback-only web surface for the shared LayerAgent frontend.
 //!
 //! The server binds to a loopback address, authenticates the browser with a
@@ -9,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -73,7 +74,8 @@ impl WebConfig {
 struct WebState {
     daemon: DaemonClient,
     sessions: Arc<SessionStore>,
-    assets: PathBuf,
+    stream_slots: Arc<tokio::sync::Semaphore>,
+    assets: Arc<BTreeMap<PathBuf, Vec<u8>>>,
     /// Hosts the browser may address this server with.
     allowed_hosts: Arc<Vec<String>>,
     /// Origin the browser may present.
@@ -95,11 +97,12 @@ pub fn build(config: &WebConfig) -> Result<(Router, String)> {
     ]);
     let state = WebState {
         daemon,
+        stream_slots: Arc::new(tokio::sync::Semaphore::new(16)),
         sessions: Arc::new(SessionStore::new(
             config.code_ttl.as_millis() as i64,
             config.session_ttl.as_millis() as i64,
         )),
-        assets: config.assets.clone(),
+        assets: Arc::new(snapshot_assets(&config.assets)?),
         allowed_hosts,
         allowed_origin: format!("http://127.0.0.1:{port}"),
     };
@@ -156,6 +159,7 @@ fn router(state: WebState) -> Router {
         .route("/api/projects", get(projects))
         .route("/api/sessions", get(sessions))
         .route("/api/sessions/{id}/events", get(session_events))
+        .route("/api/sessions/{id}/work-state", get(session_work_state))
         .route("/api/tasks", get(tasks).post(create_task))
         .route("/api/tasks/{id}", get(task))
         .route("/api/tasks/{id}/events", get(task_events))
@@ -257,7 +261,8 @@ fn authorize(
         .and_then(|cookies| cookies.get(SESSION_COOKIE).cloned())
         .and_then(|id| state.sessions.session(&id))
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    if request.method() != Method::GET && request.method() != Method::HEAD {
+    {
+        // The per-tab in-memory proof is required for reads and streams too.
         let presented = headers
             .get(CSRF_HEADER)
             .and_then(|value| value.to_str().ok())
@@ -300,13 +305,6 @@ async fn login(
             Json(json!({"error": error.to_string()})),
         )
     })?;
-    // A fresh code is shown for the next sign-in, so a second tab can be
-    // opened without restarting the server.
-    let next = state.sessions.issue_code();
-    println!(
-        "LayerAgent web: new access code (single use): {}",
-        next.code
-    );
     let cookie = format!(
         "{SESSION_COOKIE}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
         session.id,
@@ -322,6 +320,8 @@ async fn login(
     if let Ok(value) = HeaderValue::from_str(&cookie) {
         response.headers_mut().append(header::SET_COOKIE, value);
     }
+    let next = state.sessions.issue_code();
+    println!("Next web access code (single use): {}", next.code);
     Ok(response)
 }
 
@@ -345,7 +345,6 @@ async fn session_state(State(state): State<WebState>, headers: HeaderMap) -> Jso
     match session {
         Some(session) => Json(json!({
             "authenticated": true,
-            "csrf_token": session.csrf,
             "principal": session.principal,
             "tenant": session.tenant,
         })),
@@ -444,6 +443,20 @@ async fn sessions(State(state): State<WebState>, Query(query): Query<ProjectQuer
 struct CursorQuery {
     after: Option<i64>,
     limit: Option<usize>,
+}
+
+async fn session_work_state(State(state): State<WebState>, Path(id): Path<String>) -> Response {
+    if !safe_identifier(&id) {
+        return bad_request("invalid session identifier");
+    }
+    match state
+        .daemon
+        .get(&format!("/v1/sessions/{id}/work-state"))
+        .await
+    {
+        Ok(reply) => forward(reply),
+        Err(_) => daemon_unavailable(),
+    }
 }
 
 async fn session_events(
@@ -856,17 +869,26 @@ struct StreamQuery {
 
 /// Streams ordered events from a cursor. The client reconnects with the last
 /// sequence it observed, so a reload never repeats or skips work.
-async fn event_stream(State(state): State<WebState>, Query(query): Query<StreamQuery>) -> Response {
+async fn event_stream(
+    State(state): State<WebState>,
+    axum::Extension(session): axum::Extension<Session>,
+    Query(query): Query<StreamQuery>,
+) -> Response {
+    let Ok(lease) = state.stream_slots.clone().try_acquire_owned() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
     let request = match stream_target(&query) {
         Ok(target) => target,
         Err(response) => return *response,
     };
     let mut cursor = query.after.unwrap_or(0).max(0);
     let stream = async_stream::stream! {
+        let _lease = lease;
         let mut counter = cursor;
         let mut seen: std::collections::HashMap<String, (i64, i64)> =
             std::collections::HashMap::new();
         loop {
+            if state.sessions.session(&session.id).is_none() { break; }
             match request.fetch(&state, cursor).await {
                 Ok(events) => {
                     for event in events {
@@ -1075,55 +1097,66 @@ fn daemon_unavailable() -> Response {
 
 /// Serves the built frontend. Unknown paths fall back to the application
 /// shell so client-side routes survive a reload.
+fn snapshot_assets(root: &FsPath) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
+    let root = root.canonicalize()?;
+    #[cfg(target_os = "linux")]
+    let reader = layeragent_policy::files::ConfinedReader::new(&root)?;
+    let mut files = BTreeMap::new();
+    let mut total = 0usize;
+    for entry in walkdir::WalkDir::new(&root).follow_links(false) {
+        let entry = entry?;
+        ensure!(
+            !entry.path_is_symlink(),
+            "web assets cannot contain symlinks"
+        );
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        ensure!(files.len() < 2048, "web asset count limit");
+        let relative = entry.path().strip_prefix(&root)?.to_path_buf();
+        #[cfg(target_os = "linux")]
+        let source = reader.open(&relative)?;
+        #[cfg(not(target_os = "linux"))]
+        let source = std::fs::File::open(entry.path())?;
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        source.take(8 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+        total += bytes.len();
+        ensure!(
+            bytes.len() <= 8 * 1024 * 1024 && total <= 64 * 1024 * 1024,
+            "web assets size limit"
+        );
+        files.insert(relative, bytes);
+    }
+    ensure!(
+        files.contains_key(FsPath::new("index.html")),
+        "trusted web assets need index.html"
+    );
+    Ok(files)
+}
 async fn static_asset(State(state): State<WebState>, uri: axum::http::Uri) -> Response {
-    let path = uri.path().trim_start_matches('/');
-    let mut resolved = state.assets.clone();
-    if !path.is_empty() {
-        let mut safe = true;
-        for component in FsPath::new(path).components() {
-            match component {
-                Component::Normal(part) => resolved.push(part),
-                _ => {
-                    safe = false;
-                    break;
-                }
-            }
-        }
-        if !safe {
-            return (StatusCode::BAD_REQUEST, "invalid path").into_response();
-        }
-    }
-    if resolved.is_file()
-        && let Ok(bytes) = tokio::fs::read(&resolved).await
+    let path = FsPath::new(uri.path().trim_start_matches('/'));
+    if path
+        .components()
+        .any(|p| !matches!(p, Component::Normal(_)))
     {
-        let mime = content_type(&resolved);
-        return (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, mime),
-                (header::CACHE_CONTROL, "no-store"),
-            ],
-            bytes,
-        )
-            .into_response();
+        return StatusCode::BAD_REQUEST.into_response();
     }
-    let index = state.assets.join("index.html");
-    match tokio::fs::read(&index).await {
-        Ok(bytes) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-            bytes,
-        )
-            .into_response(),
-        Err(_) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "error": "the shared frontend is not built",
-                "hint": "run npm install && npm run build in frontend/",
-            })),
-        )
-            .into_response(),
-    }
+    let (path, bytes) = state.assets.get_key_value(path).unwrap_or_else(|| {
+        state
+            .assets
+            .get_key_value(FsPath::new("index.html"))
+            .expect("validated asset snapshot")
+    });
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, content_type(path)),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        bytes.clone(),
+    )
+        .into_response()
 }
 
 fn content_type(path: &FsPath) -> &'static str {

@@ -277,6 +277,12 @@ async fn launch(
     ));
     std::fs::create_dir(&profile)?;
     let mut profile_guard = ProfileGuard(Some(profile.clone()));
+    // Chromium's Local State SSL preference disables ECH (including GREASE).
+    // The proxy independently refuses encrypted destination names.
+    std::fs::write(
+        profile.join("Local State"),
+        br#"{"ssl":{"ech_enabled":false}}"#,
+    )?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

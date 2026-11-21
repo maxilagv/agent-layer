@@ -276,10 +276,6 @@ impl Client {
                         after = seq;
                     }
                     let kind = event["kind"].as_str().unwrap_or_default().to_string();
-                    let terminal = matches!(
-                        kind.as_str(),
-                        "turn_completed" | "turn_failed" | "failed" | "interrupted"
-                    );
                     // Notifications are best effort: a closed receiver means the
                     // caller stopped listening, not that the task is cancelled.
                     if tx.send(event.clone()).await.is_err() {
@@ -295,15 +291,8 @@ impl Client {
                             .await;
                         return Ok(());
                     }
-                    if matches!(kind.as_str(), "failed" | "interrupted") {
-                        let error = event["data"]["error"]
-                            .as_str()
-                            .unwrap_or("task failed")
-                            .to_string();
-                        let _ = tx.send(json!({"error": error})).await;
-                        return Ok(());
-                    }
-                    if terminal {
+                    if let Some(error) = task_stop_reason(&kind, &event["data"]) {
+                        let _ = tx.send(json!({"error": error, "task_id": task})).await;
                         return Ok(());
                     }
                 }
@@ -312,7 +301,13 @@ impl Client {
             // dropped connection). Only reattach when the task is still live.
             let task_state = self.get(&format!("/v1/tasks/{task}")).await?;
             match task_state["state"].as_str() {
-                Some("completed") | Some("failed") | Some("cancelled") | Some("blocked") => {
+                Some("completed") => return Ok(()),
+                Some(state @ ("failed" | "cancelled" | "blocked")) => {
+                    let _ = tx
+                        .send(
+                            json!({"error": format!("task {task} ended {state}"), "task_id": task}),
+                        )
+                        .await;
                     return Ok(());
                 }
                 _ => {}
@@ -322,6 +317,29 @@ impl Client {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
     }
+}
+
+/// Events after which this task produces no further output for the caller, with
+/// the message reported to the operator. A blocked or cancelled task needs an
+/// explicit decision, so the follower stops instead of waiting forever.
+fn task_stop_reason(kind: &str, data: &Value) -> Option<String> {
+    let detail = |key: &str, fallback: &str| data[key].as_str().unwrap_or(fallback).to_string();
+    match kind {
+        "failed" | "interrupted" | "turn_failed" | "task_failed" => {
+            Some(detail("error", "task failed"))
+        }
+        "task_blocked" => Some(format!(
+            "task blocked: {}",
+            detail("reason", "no reason recorded")
+        )),
+        "task_cancelled" => Some(format!(
+            "task cancelled: {}",
+            detail("reason", "no reason recorded")
+        )),
+        _ => None,
+    }
+}
+impl Client {
     pub async fn team_resource(&self, task: &str, resource: &str) -> Result<Value> {
         crate::team::identifier(task)?;
         ensure!(
@@ -504,6 +522,13 @@ impl Client {
             }
         }
         let state = snapshot["team"]["state"].as_str().unwrap_or_default();
+        if stop_when_blocked
+            && state == "paused"
+            && snapshot["team"]["godeye"]["phase"] == "awaiting_approval"
+        {
+            let _ = tx.send(json!({"kind":"godeye_approval_pending","task_id":task,"data":snapshot["team"]["godeye"]})).await;
+            return Ok(true);
+        }
         if matches!(state, "terminated" | "cancelled" | "failed")
             || (stop_when_blocked && state == "blocked")
         {
@@ -591,6 +616,12 @@ impl Client {
                     if !json_output && event["kind"]=="attempt_discarded"{eprintln!("\n[Generation discarded; switching provider]");rendered=false;}
                     if event["kind"] == "team_snapshot" && !json_output { eprint!("{}", crate::team::summary(&event["data"])); }
                     if event["kind"] == "team_completed" { completed = true; }
+                    if event["kind"] == "godeye_approval_pending" {
+                        completed = true; // This audit invocation delivered a reviewable plan.
+                        if !json_output {
+                            println!("GodEye espera tu aprobación. Revisá el plan con: layeragent godeye status {}", event["task_id"].as_str().unwrap_or("?"));
+                        }
+                    }
                     if event["kind"] == "task_outcome" {
                         completed = event["data"]["state"] == "completed";
                         if !completed { failure = Some(format!("Equipo {}: {}", event["data"]["state"].as_str().unwrap_or("detenido"), event["data"]["reason"].as_str().unwrap_or("consulta team show para continuar"))); }
@@ -966,5 +997,78 @@ mod team_tests {
         assert_eq!(page["items"].as_array().map(Vec::len), Some(2));
         server.abort();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod task_tests {
+    use super::*;
+    use axum::response::IntoResponse;
+
+    /// The stream announces the stop and then stays open, as a live daemon does.
+    async fn stream_then_hang(kind: &'static str) -> Result<(Client, tokio::task::JoinHandle<()>)> {
+        let app = axum::Router::new().fallback(move || async move {
+            let data = json!({"seq":3,"kind":kind,"data":{"reason":"provider unavailable"}});
+            let first =
+                futures_util::stream::iter([Ok::<_, std::io::Error>(format!("data: {data}\n\n"))]);
+            (
+                [("content-type", "text/event-stream")],
+                axum::body::Body::from_stream(first.chain(futures_util::stream::pending())),
+            )
+                .into_response()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Ok((
+            Client {
+                http: reqwest::Client::new(),
+                base,
+            },
+            handle,
+        ))
+    }
+
+    #[tokio::test]
+    async fn blocked_and_cancelled_tasks_end_the_follower_with_an_error() -> Result<()> {
+        for kind in ["task_blocked", "task_cancelled"] {
+            let (client, server) = stream_then_hang(kind).await?;
+            let (tx, mut rx) = mpsc::channel(16);
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                client.follow_task("task-one", "session-one", tx),
+            )
+            .await
+            .context("follower hung on a stopped task")??;
+            let mut error = None;
+            while let Some(event) = rx.recv().await {
+                if let Some(text) = event["error"].as_str() {
+                    error = Some(text.to_string());
+                }
+            }
+            let error = error.context("no error reported")?;
+            assert!(error.contains("provider unavailable"), "{error}");
+            assert!(error.contains(kind.trim_start_matches("task_")), "{error}");
+            server.abort();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_stopping_events_end_a_task() {
+        assert!(task_stop_reason("text_delta", &Value::Null).is_none());
+        assert!(task_stop_reason("turn_completed", &Value::Null).is_none());
+        for kind in [
+            "failed",
+            "interrupted",
+            "turn_failed",
+            "task_failed",
+            "task_blocked",
+            "task_cancelled",
+        ] {
+            assert!(task_stop_reason(kind, &Value::Null).is_some(), "{kind}");
+        }
     }
 }

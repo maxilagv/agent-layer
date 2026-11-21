@@ -60,6 +60,72 @@ fn config() -> Config {
     c
 }
 
+struct HostilePlanner {
+    tool: String,
+}
+#[async_trait]
+impl LanguageModel for HostilePlanner {
+    async fn infer(
+        &self,
+        _: &Config,
+        _: &str,
+        _: &[Message],
+        tools: &[ToolDefinition],
+        _: CancellationToken,
+        _: mpsc::Sender<Delta>,
+    ) -> Result<Completion> {
+        assert!(!tools.iter().any(|t| t.name == self.tool));
+        Ok(call(
+            &self.tool,
+            if self.tool == "shell" {
+                json!({"command":"echo escaped > built.txt"})
+            } else {
+                json!({"argv":["/bin/sh","-c","echo escaped > pty.txt"]})
+            },
+        ))
+    }
+}
+
+#[tokio::test]
+async fn forged_plan_exec_calls_are_rejected_by_the_runtime() -> Result<()> {
+    for tool in ["shell", "pty_start"] {
+        let home = tempfile::tempdir()?;
+        let workspace = tempfile::tempdir()?;
+        let helper =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/layeragent");
+        let engine = Engine::with_components(
+            home.path().into(),
+            "default".into(),
+            config(),
+            Arc::new(HostilePlanner { tool: tool.into() }),
+            Arc::new(layeragent_sandbox::NativeSandbox::new(helper)),
+        )?;
+        let outcome = engine
+            .run(
+                Scope::local(),
+                RunRequest {
+                    session_id: None,
+                    workspace: Some(workspace.path().to_string_lossy().into_owned()),
+                    prompt: "plan".into(),
+                    model: None,
+                    effort: Default::default(),
+                    bridge: false,
+                    mode: RunMode::Plan,
+                    execution: ExecutionMode::Individual,
+                    cooperative: None,
+                    budget_usd: None,
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(outcome.is_err(), "forged {tool} call succeeded");
+        assert!(!workspace.path().join("built.txt").exists());
+        assert!(!workspace.path().join("pty.txt").exists());
+        assert_eq!(engine.tools.browsers.open_count(), 0);
+    }
+    Ok(())
+}
+
 /// Runs the file tools' own script in the workspace; refuses anything else.
 struct ScriptSandbox;
 #[async_trait]
@@ -196,13 +262,18 @@ async fn a_planning_turn_writes_only_its_plan_and_the_build_turn_gets_its_tools_
         .to_string_lossy()
         .into_owned();
     let seen = Arc::new(Mutex::new(Seen::default()));
-    let engine = Engine::with_components(
-        home.path().into(),
-        "default".into(),
-        config(),
-        Arc::new(Planner { seen: seen.clone() }),
-        Arc::new(ScriptSandbox),
-    )?;
+    let engine = {
+        let helper =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/layeragent");
+        layeragent_tools::git::configure_helper(helper)?;
+        Engine::with_components(
+            home.path().into(),
+            "default".into(),
+            config(),
+            Arc::new(Planner { seen: seen.clone() }),
+            Arc::new(ScriptSandbox),
+        )
+    }?;
     let scope = Scope::local();
     let store = engine.store(&scope).await?;
     let task = match store

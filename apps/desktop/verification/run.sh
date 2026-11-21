@@ -18,7 +18,7 @@ root=$(cd "$(dirname "$0")/../../.." && pwd)
 verification="$root/apps/desktop/verification"
 
 cd "$verification/check-core"
-cargo test
+cargo test --locked
 
 cd "$verification/check-cmds"
-cargo check
+cargo check --locked

@@ -4,9 +4,16 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+ProtectClock=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+RestrictRealtime=true
+LockPersonality=true
 Type=simple
 ExecStart=%h/.local/bin/layeragent serve
 EnvironmentFile=%h/.config/layeragent/service.env
+ExecStartPre=/usr/bin/chmod 600 %h/.config/layeragent/service.env
 Restart=on-failure
 RestartSec=3
 KillMode=control-group
@@ -16,6 +23,9 @@ UMask=0077
 # These limits cover the daemon and all of its tools. Override for your workload.
 TasksMax=512
 MemoryMax=8G
+# The TCP gateway holds at most 512 connections (unauthenticated ones are closed after
+# 10 s without a request head), leaving the remaining descriptors to the owner-only
+# UNIX socket, the store and tools. Keep this well above 512.
 LimitNOFILE=4096
 # Lets policy.limits.cgroup give each tool run its own memory/pids/cpu ceilings. The daemon
 # itself runs in the `supervisor` subgroup (systemd 254+), leaving the service group free to

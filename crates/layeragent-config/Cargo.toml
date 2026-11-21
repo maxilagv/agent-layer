@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+libc = "0.2"
 layeragent-protocol.workspace = true
 layeragent-policy.workspace = true
 serde.workspace = true
@@ -16,6 +17,7 @@ sha2.workspace = true
 hex.workspace = true
 toml = "0.9"
 directories = "6"
+url = "2"
 
 [dev-dependencies]
 tempfile.workspace = true

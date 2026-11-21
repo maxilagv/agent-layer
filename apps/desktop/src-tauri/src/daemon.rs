@@ -95,7 +95,7 @@ impl Endpoint {
     /// The home directory is `$LAYERAGENT_HOME` when set, otherwise the platform
     /// configuration directory. The profile defaults to `default`.
     pub fn resolve() -> Result<Self, DaemonError> {
-        Self::with_home_and_profile(default_home(), "default")
+        Self::with_home_and_profile(default_home()?, "default")
     }
 
     /// Resolve the endpoint for an explicit home directory and profile.
@@ -111,17 +111,17 @@ impl Endpoint {
 }
 
 /// LayerAgent home directory, honouring `LAYERAGENT_HOME` first.
-fn default_home() -> PathBuf {
+fn default_home() -> Result<PathBuf, DaemonError> {
     if let Some(home) = std::env::var_os("LAYERAGENT_HOME") {
-        return PathBuf::from(home);
+        return Ok(PathBuf::from(home));
     }
     if let Some(config) = std::env::var_os("XDG_CONFIG_HOME") {
-        return PathBuf::from(config).join("layeragent");
+        return Ok(PathBuf::from(config).join("layeragent"));
     }
     if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join(".config").join("layeragent");
+        return Ok(PathBuf::from(home).join(".config").join("layeragent"));
     }
-    PathBuf::from(".layeragent")
+    Err(DaemonError::Invalid("no operator home is configured".into()))
 }
 
 /// A profile name is a short opaque token.

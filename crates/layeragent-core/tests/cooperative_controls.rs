@@ -430,13 +430,18 @@ async fn the_operator_pauses_resumes_and_retires_one_writer_while_the_team_works
     git(&project, &["commit", "-q", "-m", "base"]);
 
     let desk = Arc::new(Desk::default());
-    let engine = Engine::with_components(
-        home.path().into(),
-        "default".into(),
-        config(),
-        Arc::new(TeamModel { desk: desk.clone() }),
-        Arc::new(FileSandbox),
-    )?;
+    let engine = {
+        let helper =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/layeragent");
+        layeragent_tools::git::configure_helper(helper)?;
+        Engine::with_components(
+            home.path().into(),
+            "default".into(),
+            config(),
+            Arc::new(TeamModel { desk: desk.clone() }),
+            Arc::new(FileSandbox),
+        )
+    }?;
     let scope = Scope::local();
     let store = engine.store(&scope).await?;
     let mut options = CooperativeOptions {

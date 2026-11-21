@@ -16,7 +16,15 @@ const MAX_SUBMISSIONS: usize = 200;
 const MAX_SUBMISSION_BYTES: u64 = 1_048_576;
 
 /// Reads the public metadata of the remote jobs of this profile.
-pub(super) async fn remote_jobs(State(s): State<ApiState>) -> ApiResult<Json<Value>> {
+pub(super) async fn remote_jobs(
+    State(s): State<ApiState>,
+    axum::Extension(i): axum::Extension<super::Identity>,
+) -> ApiResult<Json<Value>> {
+    if !i.owner {
+        return Err(super::ApiError::forbidden(anyhow::anyhow!(
+            "owner required"
+        )));
+    }
     let config = s.engine.config().await;
     let Some(bridge) = config.remote.clone() else {
         return Ok(Json(

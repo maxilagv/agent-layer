@@ -204,6 +204,32 @@ def main():
             cli('pair-accept', '--keys', base/'runner.keys.json', '--certificate', base/'runner.pem',
                 '--request', request, '--enrollment', base/'enrollment-transfer.json', '--owner-key',
                 owner['signing_key'], '--out', base/'enrollment.json', expect_success=False)
+            # Authenticated idle runner connections must not consume the owner's
+            # reserved control capacity. Exercise real mTLS, not just a semaphore.
+            runner_tls = ssl.create_default_context(cafile=str(base/'ca.pem'))
+            runner_tls.load_cert_chain(str(base/'runner.pem'), str(base/'runner.key'))
+            idle = []
+            try:
+                for _ in range(64):
+                    try:
+                        connection = runner_tls.wrap_socket(socket.create_connection(('127.0.0.1', server_port), timeout=2), server_hostname='localhost')
+                        connection.settimeout(.05)
+                        idle.append(connection)
+                    except (OSError, ssl.SSLError):
+                        pass
+                cli('jobs', '--config', client_config)
+                alive = 0
+                for connection in idle:
+                    try:
+                        connection.recv(1)
+                    except socket.timeout:
+                        alive += 1
+                    except (OSError, ssl.SSLError):
+                        pass
+                assert alive <= 4, f'one runner held {alive} authenticated connections'
+            finally:
+                for connection in idle:
+                    connection.close()
             project = base/'project'
             (project/'docs').mkdir(parents=True)
             (project/'docs/a.txt').write_text('original project content')
@@ -376,6 +402,7 @@ def main():
             runners = json.loads(cli('runners', '--config', client_config).stdout)
             assert all(r['revoked'] for r in runners)
             print(json.dumps({'postgres_queue': 'passed', 'mtls': 'passed', 'pairing': 'passed',
+                              'authenticated_idle_connection_cap_and_owner_control': 'passed',
                               'encrypted_file_effects': 'passed', 'permission_rejections': 'passed',
                               'local_disconnect_and_revocation': 'passed', 'restore_guard': 'passed',
                               'native_execution_and_agent': 'passed' if args.native else 'not requested',

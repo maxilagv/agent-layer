@@ -12,6 +12,23 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::{path::Path, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
+async fn accept_retry<T, F, Fut>(cancel: &CancellationToken, mut accept: F) -> Option<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<T>>,
+{
+    loop {
+        let accepted = tokio::select! {_=cancel.cancelled()=>return None,r=accept()=>r};
+        match accepted {
+            Ok(peer) => return Some(peer),
+            Err(error) => {
+                eprintln!("remote accept failed; retrying: {error}");
+                tokio::select! {_=cancel.cancelled()=>return None,_=tokio::time::sleep(Duration::from_millis(50))=>{}}
+            }
+        }
+    }
+}
+
 pub fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
     let bytes = std::fs::read(path)?;
     ensure!(bytes.len() <= 65536, "certificate bundle exceeds limit");
@@ -87,26 +104,91 @@ pub async fn serve(
             state.clone(),
             admission,
         ))
-        .with_state(state);
+        .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
     let slots = Arc::new(tokio::sync::Semaphore::new(64));
+    let owner_slots = Arc::new(tokio::sync::Semaphore::new(8));
+    let certificates = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::<
+        String,
+        std::sync::Weak<tokio::sync::Semaphore>,
+    >::new()));
+    let handshakes = Arc::new(tokio::sync::Semaphore::new(32));
+    let mut peers: std::collections::BTreeMap<
+        std::net::IpAddr,
+        std::sync::Weak<tokio::sync::Semaphore>,
+    > = Default::default();
     loop {
-        let (socket, _) = tokio::select! {_=cancel.cancelled()=>break,r=listener.accept()=>r?};
-        let Ok(permit) = slots.clone().try_acquire_owned() else {
+        let Some((socket, address)) = accept_retry(&cancel, || listener.accept()).await else {
+            break;
+        };
+        let Ok(handshake) = handshakes.clone().try_acquire_owned() else {
             continue;
         };
+        peers.retain(|_, p| p.strong_count() > 0);
+        if peers.len() >= 1024 {
+            continue;
+        }
+        let peer_slots = peers
+            .get(&address.ip())
+            .and_then(std::sync::Weak::upgrade)
+            .unwrap_or_else(|| {
+                let slot = Arc::new(tokio::sync::Semaphore::new(4));
+                peers.insert(address.ip(), Arc::downgrade(&slot));
+                slot
+            });
+        let Ok(peer_handshake) = peer_slots.try_acquire_owned() else {
+            continue;
+        };
+        let slots = slots.clone();
+        let owner_slots = owner_slots.clone();
+        let certificates = certificates.clone();
+        let authority = state.clone();
         let acceptor = acceptor.clone();
         let app = app.clone();
         let stop = cancel.clone();
         tokio::spawn(async move {
-            let _permit = permit;
             let work = async {
-                let tls = tokio::time::timeout(Duration::from_secs(5), acceptor.accept(socket))
+                let tls = tokio::time::timeout(Duration::from_secs(2), acceptor.accept(socket))
                     .await
                     .ok()?
                     .ok()?;
+                drop(handshake);
+                drop(peer_handshake);
                 let certificate = tls.get_ref().1.peer_certificates()?.first()?;
                 let peer = Peer(layeragent_policy::digest(certificate.as_ref()));
+                let owner = peer.0 == authority.owner;
+                let _permit = if owner { owner_slots } else { slots }
+                    .try_acquire_owned()
+                    .ok()?;
+                let certificate_slot = {
+                    let mut map = certificates.lock().ok()?;
+                    map.retain(|_, weak| weak.strong_count() > 0);
+                    if map.len() >= 1024 {
+                        return None;
+                    }
+                    let slots = map
+                        .get(&peer.0)
+                        .and_then(std::sync::Weak::upgrade)
+                        .unwrap_or_else(|| {
+                            let slots =
+                                Arc::new(tokio::sync::Semaphore::new(if owner { 8 } else { 4 }));
+                            map.insert(peer.0.clone(), Arc::downgrade(&slots));
+                            slots
+                        });
+                    slots.try_acquire_owned().ok()?
+                };
+                if !owner
+                    && !tokio::time::timeout(
+                        Duration::from_secs(2),
+                        authority.queue.transport_authorized(&peer.0),
+                    )
+                    .await
+                    .ok()?
+                    .ok()?
+                {
+                    return None;
+                }
+                let _certificate_slot = certificate_slot;
                 let service =
                     hyper_util::service::TowerToHyperService::new(app.layer(Extension(peer)));
                 let mut builder = hyper_util::server::conn::auto::Builder::new(
@@ -143,6 +225,15 @@ async fn admission(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     let is_owner = peer.0 == api.owner;
+    if !is_owner
+        && !api
+            .queue
+            .transport_authorized(&peer.0)
+            .await
+            .unwrap_or(false)
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if !is_owner
         && (request.method() != axum::http::Method::POST
             || ![
@@ -354,5 +445,37 @@ impl RemoteClient {
                 .await?,
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn accept_errors_preserve_service_and_remain_cancellable() {
+        let cancel = CancellationToken::new();
+        let mut attempts = 0;
+        let peer = accept_retry(&cancel, || {
+            attempts += 1;
+            std::future::ready(match attempts {
+                1 => Err(std::io::Error::from_raw_os_error(libc::ECONNABORTED)),
+                2 => Err(std::io::Error::from_raw_os_error(libc::EMFILE)),
+                _ => Ok("legitimate peer"),
+            })
+        })
+        .await;
+        assert_eq!(peer, Some("legitimate peer"));
+        assert_eq!(attempts, 3);
+        let stop = cancel.clone();
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            stop.cancel();
+        });
+        let peer = accept_retry::<(), _, _>(&cancel, || {
+            std::future::ready(Err(std::io::Error::from_raw_os_error(libc::EMFILE)))
+        })
+        .await;
+        assert_eq!(peer, None);
+        let _ = timer.await;
     }
 }

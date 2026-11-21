@@ -247,10 +247,7 @@ impl Storage {
                 Some(name) => name.trim().to_string(),
                 None => format!("consultant-{}", total + 1),
             };
-            ensure!(
-                !name.is_empty() && name.len() <= 64,
-                "consultant name must contain 1..64 bytes"
-            );
+            member_name(&name)?;
             let taken: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM team_members WHERE team_id=?1 AND name=?2)",
                 params![team, name],

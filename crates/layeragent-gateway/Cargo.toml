@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+layeragent-tools.workspace = true
 layeragent-protocol.workspace = true
 layeragent-config.workspace = true
 layeragent-storage.workspace = true
@@ -30,7 +31,9 @@ tracing.workspace = true
 async-trait.workspace = true
 schemars.workspace = true
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
-rmcp = { version = "3.5", features = ["server", "transport-streamable-http-server"] }
+rmcp = { version = "3.9", features = ["server", "transport-streamable-http-server"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
 
 [dev-dependencies]
 tempfile.workspace = true

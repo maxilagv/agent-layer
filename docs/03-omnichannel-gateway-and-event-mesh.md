@@ -44,6 +44,6 @@ Live platform qualification requires separate accounts and credentials. Durable 
 
 The enabled client adapter is `project-files`: an application-owned catalog with explicit identity/project/tool/operation/destination grants. File effects are checked in the service through descriptor-relative resolution and per-operation Linux Landlock workers. Discovery and calls retain the core approval boundary. Base read-only policy further removes mutation tools.
 
-Arbitrary stdio/HTTP clients are disabled until an adapter can verify effective restrictions. Existing `enabled = true` configurations without reviewed grants fail validation; tool annotations and a displayed approval are not proof of read-only behavior.
+External clients use [confined offline stdio or reviewed HTTP account boundaries](17-mcp-connections.md). Existing `enabled = true` configurations without reviewed grants fail validation; tool annotations and a displayed approval are not proof of read-only behavior. HTTP connections explicitly trust the remote service account authority.
 
 Runtime server tools remain `layeragent_run` and `layeragent_sessions`. HTTP access is owner-only; the encrypted remote bridge uses a separate `/remote/v1` mTLS service. See [remote execution and MCP trust](14-remote-execution-and-mcp-trust.md) for pairing, schema/catalog pinning, queue states and deployment boundaries.

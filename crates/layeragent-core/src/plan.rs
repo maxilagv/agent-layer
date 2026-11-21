@@ -9,7 +9,13 @@ pub(crate) const WRITE_SCOPE: &str = "docs/plan";
 /// own browser, memory, skills, budget and read-only delegation, plus file
 /// writes limited to [`WRITE_SCOPE`]. Shell, terminals, Git writes, MCP calls,
 /// custom tools and skill authoring are left out.
-const PLAN_TOOLS: [&str; 33] = [
+const PLAN_TOOLS: [&str; 39] = [
+    "work_state_read",
+    "work_state_update",
+    "code_search",
+    "code_inspect",
+    "code_references",
+    "code_diagnostics",
     "context_status",
     "compact_context",
     "budget_status",

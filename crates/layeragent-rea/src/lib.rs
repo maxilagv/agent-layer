@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use anyhow::{Context, Result, bail, ensure};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use layeragent_protocol::{Evidence, now_ms};
@@ -9,12 +10,12 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
-pub async fn inspect(store: &Storage, path: &Path) -> Result<Value> {
+pub fn inspect_file(path: &Path) -> Result<Value> {
     ensure!(
         path.metadata()?.len() <= 64 * 1024 * 1024,
         "artifact exceeds the 64 MiB inspection limit"
     );
-    let bytes = tokio::fs::read(path).await?;
+    let bytes = std::fs::read(path)?;
     let sha = hex::encode(Sha256::digest(&bytes));
     let mut histogram = [0usize; 256];
     for b in &bytes {
@@ -47,6 +48,11 @@ pub async fn inspect(store: &Storage, path: &Path) -> Result<Value> {
             "unclassified"
         });
     }
+    Ok(result)
+}
+pub async fn inspect(store: &Storage, path: &Path) -> Result<Value> {
+    let mut result = inspect_file(path)?;
+    let sha = result["sha256"].as_str().unwrap_or_default().to_string();
     let record = store
         .evidence(
             "observed",
@@ -67,6 +73,7 @@ pub async fn bridge(
     workspace: &Path,
     target: &Path,
     name: &str,
+    operator_policy: &layeragent_config::Policy,
     cancel: CancellationToken,
 ) -> Result<Value> {
     let file = target.to_string_lossy().to_string();
@@ -109,7 +116,10 @@ pub async fn bridge(
         ],
         _ => bail!("unknown bridge; IDA/Hopper are available through configured MCP servers"),
     };
-    let policy = layeragent_sandbox_policy();
+    let mut policy = operator_policy.clone();
+    policy.write = false;
+    policy.write_roots.clear();
+    policy.network = false;
     let output = sandbox
         .execute(
             ExecRequest {
@@ -216,5 +226,20 @@ pub fn verify_seal(seal: &Value) -> Result<()> {
         seal["signature"].as_str().context("missing signature")?,
     )?)?;
     VerifyingKey::from_bytes(&key)?.verify(&serde_json::to_vec(&seal["payload"])?, &sig)?;
+    Ok(())
+}
+
+/// A caller-supplied trusted key and the current record count/head are mandatory.
+pub fn verify_seal_trusted(seal: &Value, records: &[Evidence], trusted: &str) -> Result<()> {
+    ensure!(
+        seal["public_key"].as_str() == Some(trusted),
+        "untrusted ledger signer"
+    );
+    verify_seal(seal)?;
+    ensure!(
+        seal["payload"]["records"].as_u64() == Some(records.len() as u64)
+            && seal["payload"]["head"] == verify_ledger(records)?,
+        "ledger differs from trusted seal (truncated, extended or rewritten)"
+    );
     Ok(())
 }

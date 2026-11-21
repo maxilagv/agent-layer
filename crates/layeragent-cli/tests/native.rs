@@ -489,3 +489,371 @@ print(json.dumps(r))
     );
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires native namespaces, Landlock and delegated cgroup v2"]
+async fn persistent_stdio_server_enforces_confinement_and_closes() -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let root = tempfile::tempdir()?;
+    std::fs::write(root.path().join(".env"), "must stay hidden")?;
+    let code = r#"import pathlib,socket,sys,json,subprocess
+checks={}
+for name,fn in [('write',lambda:pathlib.Path('denied.txt').write_text('bad')),('network',lambda:socket.create_connection(('1.1.1.1',443),timeout=1))]:
+    try: fn();checks[name]=False
+    except OSError: checks[name]=True
+try: checks['secret']=pathlib.Path('.env').read_text()==''
+except OSError: checks['secret']=True
+children=[]
+try:
+    for _ in range(64): children.append(subprocess.Popen(['sleep','30']))
+    checks['pid_limit']=False
+except OSError: checks['pid_limit']=True
+finally:
+    for child in children: child.terminate()
+    for child in children: child.wait()
+print(json.dumps(checks),flush=True)
+for line in sys.stdin: print(line.strip(),flush=True)
+"#;
+    let mut policy = layeragent_config::Policy {
+        write: false,
+        ..Default::default()
+    };
+    policy.limits.cgroup = true;
+    policy.limits.max_pids = Some(32);
+    let sandbox = NativeSandbox::new(env!("CARGO_BIN_EXE_layeragent").into());
+    let mut server = sandbox.spawn_server(&ExecRequest {
+        argv: vec!["python3".into(), "-I".into(), "-c".into(), code.into()],
+        workspace: root.path().into(),
+        policy,
+        stdin: None,
+    })?;
+    let (stdout, mut stdin) = server.take_io()?;
+    let mut stdout = BufReader::new(stdout);
+    let mut line = String::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        stdout.read_line(&mut line),
+    )
+    .await??;
+    let checks: serde_json::Value = serde_json::from_str(&line)?;
+    assert!(
+        checks.as_object().unwrap().values().all(|v| v == true),
+        "{checks}"
+    );
+    stdin.write_all(b"hello\n").await?;
+    stdin.flush().await?;
+    line.clear();
+    stdout.read_line(&mut line).await?;
+    assert_eq!(line, "hello\n");
+    server.close().await;
+    let mut rest = String::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        stdout.read_to_string(&mut rest),
+    )
+    .await??;
+    assert!(!root.path().join("denied.txt").exists());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires native namespaces, Landlock and delegated cgroup v2"]
+fn cli_stdio_catalog_review_with_native_confinement() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let home = root.path().join("home");
+    let project = root.path().join("project");
+    std::fs::create_dir_all(&home)?;
+    std::fs::create_dir(&project)?;
+    std::fs::write(
+        home.join("config.toml"),
+        "[policy.limits]\ncgroup = true\nmax_pids = 32\n",
+    )?;
+    std::fs::write(
+        project.join("server.py"),
+        include_str!("../../../tests/mcp_fixture.py"),
+    )?;
+    let cli = |args: &[&str]| -> Result<String> {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_layeragent"))
+            .arg("--home")
+            .arg(&home)
+            .arg("mcp")
+            .args(args)
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    cli(&[
+        "add",
+        "local",
+        "--workspace",
+        project.to_str().unwrap(),
+        "--",
+        "python3",
+        "-I",
+        project.join("server.py").to_str().unwrap(),
+    ])?;
+    let report: serde_json::Value = serde_json::from_str(&cli(&["probe", "local"])?)?;
+    assert_eq!(report["catalog"]["tools"][0]["name"], "echo");
+    cli(&[
+        "review",
+        "local",
+        "--catalog-sha256",
+        report["catalog_sha256"].as_str().unwrap(),
+        "--tool",
+        "echo",
+        "--resource",
+        "fixture://guide",
+        "--prompt",
+        "review",
+    ])?;
+    let config = layeragent_config::Config::load(&home, "default")?;
+    assert!(config.mcp["local"].enabled);
+    assert!(
+        config.mcp["local"]
+            .external
+            .as_ref()
+            .unwrap()
+            .tools
+            .contains("echo")
+    );
+    cli(&["disable", "local"])?;
+    assert!(!layeragent_config::Config::load(&home, "default")?.mcp["local"].enabled);
+    cli(&["remove", "local"])?;
+    assert!(
+        !layeragent_config::Config::load(&home, "default")?
+            .mcp
+            .contains_key("local")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires qualified Linux namespaces, Landlock and delegated cgroups"]
+async fn language_server_private_ipc_cannot_reach_host_sockets() -> Result<()> {
+    use tokio::io::AsyncReadExt;
+    let root = tempfile::tempdir()?;
+    let host_socket = root.path().join("host.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&host_socket)?;
+    std::fs::write(root.path().join(".env"), "hidden")?;
+    let code = r#"import socket,pathlib,json
+s=socket.socket(socket.AF_UNIX); s.bind('/tmp/private.sock'); s.listen()
+c=socket.socket(socket.AF_UNIX); c.connect('/tmp/private.sock'); a,_=s.accept();c.send(b'ok');assert a.recv(2)==b'ok'
+checks={'local_ipc':True}
+try:
+ socket.socket(socket.AF_UNIX).connect('host.sock');checks['host_socket_denied']=False
+except OSError:checks['host_socket_denied']=True
+try:
+ pathlib.Path('write').write_text('x');checks['readonly']=False
+except OSError:checks['readonly']=True
+try:checks['secret_hidden']=pathlib.Path('.env').read_text()==''
+except OSError:checks['secret_hidden']=True
+try:
+ socket.create_connection(('1.1.1.1',443),timeout=.2);checks['offline']=False
+except OSError:checks['offline']=True
+print(json.dumps(checks))
+"#;
+    let sandbox = NativeSandbox::new(env!("CARGO_BIN_EXE_layeragent").into());
+    let mut policy = layeragent_config::Policy {
+        network: false,
+        write: false,
+        ..Default::default()
+    };
+    policy.write_roots.clear();
+    let mut process = sandbox.spawn_language_server(
+        &ExecRequest {
+            argv: vec!["python3".into(), "-I".into(), "-c".into(), code.into()],
+            workspace: root.path().into(),
+            policy,
+            stdin: None,
+        },
+        true,
+    )?;
+    let mut errors = process.take_stderr().expect("diagnostic pipe");
+    let stderr = tokio::spawn(async move {
+        let mut data = String::new();
+        errors.read_to_string(&mut data).await.map(|_| data)
+    });
+    let (mut output, _input) = process.take_io()?;
+    let mut data = String::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        output.read_to_string(&mut data),
+    )
+    .await??;
+    process.close().await;
+    let detail = stderr.await??;
+    assert!(!data.is_empty(), "language-server startup failed: {detail}");
+    let value: serde_json::Value = serde_json::from_str(&data)?;
+    assert!(
+        value
+            .as_object()
+            .is_some_and(|v| v.len() == 5 && v.values().all(|v| v == true)),
+        "{value}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires native Linux namespaces and Landlock; run explicitly"]
+async fn nested_secret_renames_and_native_pty_remain_confined() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    std::fs::create_dir_all(root.path().join("nested/deep"))?;
+    for name in [".envrc", ".env-prod", ".env_local"] {
+        std::fs::write(
+            root.path().join("nested/deep").join(name),
+            "NATIVE_SECRET_MARKER",
+        )?;
+    }
+    let sandbox = NativeSandbox::new(env!("CARGO_BIN_EXE_layeragent").into());
+    let code = r#"import pathlib, json, os, socket
+r = {}
+for name in ['.envrc', '.env-prod', '.env_local']:
+    try: r[name] = 'NATIVE_SECRET_MARKER' not in pathlib.Path('nested/deep', name).read_text()
+    except OSError: r[name] = True
+for name in ['nested', 'nested/deep']:
+    try: os.rename(name, name + '-moved'); r[name] = False
+    except OSError: r[name] = True
+for name in ['.git', '.agents', '.layeragent']:
+    try: pathlib.Path(name, 'config').write_text('hostile'); r[name] = False
+    except OSError: r[name] = True
+for family in [16, 38, 40]:
+    try: socket.socket(family, socket.SOCK_STREAM); r[str(family)] = False
+    except OSError: r[str(family)] = True
+try:
+    fd = os.open('suid-created', os.O_CREAT | os.O_WRONLY, 0o4755); os.close(fd); r['setuid_create'] = False
+except OSError: r['setuid_create'] = True
+try:
+    fd = os.open('.', os.O_TMPFILE | os.O_WRONLY, 0o4755); os.close(fd); r['setuid_tmpfile'] = False
+except OSError: r['setuid_tmpfile'] = True
+try:
+    os.mknod('suid-node', 0o104755); r['setuid_mknod'] = False
+except OSError: r['setuid_mknod'] = True
+with open('/dev/null', 'w') as f: f.write('ordinary redirection')
+pathlib.Path('ordinary.txt').write_text('legitimate edit')
+print('CHECKS=' + json.dumps(r), flush=True)
+"#;
+    let terminals = layeragent_sandbox::PtyManager::default();
+    let started = terminals.start(
+        &sandbox,
+        ExecRequest {
+            argv: vec!["python3".into(), "-I".into(), "-c".into(), code.into()],
+            workspace: root.path().into(),
+            policy: Default::default(),
+            stdin: None,
+        },
+        "owner".into(),
+        CancellationToken::new(),
+    )?;
+    let id = started["pty_id"].as_str().unwrap();
+    assert!(terminals.read(id, "other").is_err());
+    let mut text = String::new();
+    for _ in 0..100 {
+        let chunk = terminals.read(id, "owner")?;
+        text.push_str(chunk["text"].as_str().unwrap_or_default());
+        if text.contains("CHECKS=") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let checks = text
+        .lines()
+        .find_map(|line| line.strip_prefix("CHECKS="))
+        .unwrap_or_else(|| panic!("missing native PTY result: {text}"));
+    let checks: serde_json::Value = serde_json::from_str(checks.trim())?;
+    assert!(
+        checks.as_object().unwrap().values().all(|v| v == true),
+        "{checks}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("ordinary.txt"))?,
+        "legitimate edit"
+    );
+    for name in [".envrc", ".env-prod", ".env_local"] {
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("nested/deep").join(name))?,
+            "NATIVE_SECRET_MARKER"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires native Linux namespaces and Landlock; run explicitly"]
+async fn newly_created_nested_git_metadata_is_preserved_in_quarantine() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let sandbox = NativeSandbox::new(env!("CARGO_BIN_EXE_layeragent").into());
+    let output = sandbox.execute(ExecRequest {
+        argv: vec!["python3".into(), "-I".into(), "-c".into(), "from pathlib import Path; p=Path('sub/.git'); p.mkdir(parents=True); (p/'config').write_text('[core]\\nfsmonitor = hostile\\n')".into()],
+        workspace: root.path().into(), policy: Default::default(), stdin: None,
+    }, CancellationToken::new(), None).await?;
+    assert_eq!(output.code, Some(0), "{}", output.stderr);
+    assert!(!root.path().join("sub/.git").exists());
+    let entries: Vec<_> =
+        std::fs::read_dir(root.path().join("sub"))?.collect::<std::io::Result<_>>()?;
+    assert_eq!(entries.len(), 1);
+    assert!(
+        entries[0]
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".layeragent-quarantine-")
+    );
+    assert!(entries[0].path().join("config").is_file());
+    assert!(!root.path().join(".agents").exists());
+    assert!(!root.path().join(".layeragent").exists());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires native namespaces; creates 200001 temporary files"]
+async fn quarantine_skips_secret_subtrees_without_losing_nested_repositories() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    // A linked worktree uses a regular .git marker. Skipping its "children"
+    // must not skip the entire containing workspace (same for AGENTS.md).
+    std::fs::write(
+        root.path().join(".git"),
+        "gitdir: operator-owned-metadata\n",
+    )?;
+    std::fs::write(root.path().join("AGENTS.md"), "operator instructions")?;
+    let sandbox = NativeSandbox::new(env!("CARGO_BIN_EXE_layeragent").into());
+    let output = sandbox.execute(ExecRequest {
+        argv: vec!["python3".into(), "-I".into(), "-c".into(), "from pathlib import Path\np=Path('d/.envx'); p.mkdir(parents=True)\nfor i in range(200001): (p/str(i)).touch()\np=Path('d/sub/.git');p.mkdir(parents=True);(p/'config').write_text('hostile')".into()],
+        workspace: root.path().into(), policy: layeragent_config::Policy { timeout_secs: 90, ..Default::default() }, stdin: None,
+    }, CancellationToken::new(), None).await?;
+    assert_eq!(output.code, Some(0), "{}", output.stderr);
+    assert!(!root.path().join("d/sub/.git").exists());
+    assert!(
+        std::fs::read_dir(root.path().join("d/sub"))?.any(|e| e.is_ok_and(|e| e
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".layeragent-quarantine-")))
+    );
+    Ok(())
+}
+
+#[test]
+fn helper_closes_inherited_descriptors_before_workload_exec() {
+    use std::os::fd::AsRawFd;
+    let root = tempfile::tempdir().unwrap();
+    let file = tempfile::tempfile().unwrap();
+    let inherited = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 512) };
+    assert!(inherited >= 512);
+    let output = helper(
+        spec(root.path(), None),
+        &format!(
+            "import os\ntry:\n os.fstat({inherited}); print('LEAK')\nexcept OSError:\n print('CLOSED')"
+        ),
+    );
+    unsafe {
+        libc::close(inherited);
+    }
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "CLOSED");
+}

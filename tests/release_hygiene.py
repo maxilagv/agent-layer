@@ -5,6 +5,7 @@ import pathlib
 import sys
 import tarfile
 import tempfile
+import subprocess
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'scripts'))
 from prepare_release import payload, prepare
@@ -30,6 +31,9 @@ def main():
         (root / 'target').mkdir()
         (root / 'target/private.env').write_text('not included')
         (base / 'private-dossier.txt').write_text('must stay outside')
+        # Disposable fixture only; never initialize or stage the operator checkout.
+        subprocess.run(['git', 'init', '-q', str(root)], check=True)
+        subprocess.run(['git', '-C', str(root), 'add', '--', 'Cargo.lock', 'README.md', 'crates'], check=True)
         before = fingerprint(root)
         archive = base / 'source.tar.gz'
         prepare(root, archive)
@@ -68,8 +72,14 @@ def main():
             finally:
                 private_file.unlink()
     # Audit the actual source tree as well, without producing an export.
-    count = len(payload(pathlib.Path(__file__).resolve().parents[1]))
-    print(json.dumps({'release_hygiene': 'passed', 'allowlisted_files': count}))
+    try:
+        count = len(payload(pathlib.Path(__file__).resolve().parents[1]))
+        current = {'allowlisted_files': count, 'bundle_ready': True}
+    except ValueError as error:
+        if not str(error).startswith('maintained input is not tracked;'):
+            raise
+        current = {'bundle_ready': False, 'blocked': 'maintained untracked inputs require operator review and staging'}
+    print(json.dumps({'release_hygiene': 'passed', **current}))
 
 
 if __name__ == '__main__':

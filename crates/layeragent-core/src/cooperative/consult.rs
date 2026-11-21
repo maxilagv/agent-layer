@@ -128,6 +128,7 @@ pub(super) fn members_view(
         "members":members,
         "revision":snapshot.revision,
         "state":snapshot.state,
+        "godeye":snapshot.godeye,
         "self":{"member_id":current.member_id,"role":current.role.as_str(),"model":current.activation_model,"model_id":current.model_identity},
         "open_questions":snapshot.open_questions,
         "limits":snapshot.options.limits,
@@ -199,6 +200,9 @@ pub(super) fn prompt(task: &Task, snapshot: &TeamSnapshot, member: &Value, model
     );
     if snapshot.options.cross_model_review {
         prompt.push_str(" This team requires cross-model review: the runtime approves a patch only from a model other than the one that wrote it.");
+    }
+    if let Some(state) = &snapshot.godeye {
+        prompt.push_str(&format!(" GodEye phase: {}. During audit/review you have static reading and peer messaging only; runtime execution requires an exact plan accepted by a reviewer and explicitly approved by the operator. Use godeye_status for current authority and team_conversation to recover your messages. A consultant cannot propose or approve a plan.", state["phase"].as_str().unwrap_or("audit")));
     }
     prompt
 }

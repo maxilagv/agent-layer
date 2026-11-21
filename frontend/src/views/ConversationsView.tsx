@@ -49,6 +49,13 @@ export function ConversationsView() {
     enabled: openSessionId !== null,
   });
 
+  const workStateRevision = feed.events.filter(event => ["work_state_updated", "context_compacted", "turn_completed"].includes(event.kind)).length;
+  const workState = useSnapshot(
+    () => openSessionId && client.sessionWorkState ? client.sessionWorkState(openSessionId) : Promise.resolve(null),
+    [scopeKey, openSessionId, workStateRevision],
+    openSessionId !== null && Boolean(client.sessionWorkState),
+  );
+
   const loadOlder = useCallback(async () => {
     if (openSessionId === null) return;
     setOlderLoading(true);
@@ -145,6 +152,8 @@ export function ConversationsView() {
           {olderError ? (
             <ErrorState message={`Unable to load older events: ${olderError}`} onRetry={() => void loadOlder()} />
           ) : null}
+          {workState.error ? <ErrorState message={`Unable to load work state: ${workState.error}`} onRetry={workState.reload} /> : null}
+          {workState.data ? <details><summary>Work state · revision {workState.data.state.revision}</summary><p className="muted">Working notes. Successful checks must be supported by execution evidence.</p><ul>{workState.data.state.items.map((item, index) => <li key={`${workState.data!.state.revision}:${index}`}><strong>{item.kind}</strong>: {item.text}<small> · Sources: {item.source_sequences.join(', ')}</small></li>)}</ul></details> : null}
           <EventTimeline events={[...timeline].sort(bySeq)} caption="Session events" />
         </section>
       ) : null}

@@ -18,6 +18,107 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 struct FixtureModel;
+struct PanicModel;
+#[async_trait]
+impl LanguageModel for PanicModel {
+    async fn infer(
+        &self,
+        _: &Config,
+        _: &str,
+        _: &[Message],
+        _: &[ToolDefinition],
+        _: CancellationToken,
+        _: mpsc::Sender<Delta>,
+    ) -> Result<Completion> {
+        panic!("controlled fixture panic");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires native Linux PTY and LAYERAGENT_TEST_HELPER"]
+async fn a_panicking_turn_closes_live_terminals_and_retires_active_state() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let workspace = tempfile::tempdir()?;
+    let helper = std::path::PathBuf::from(
+        std::env::var_os("LAYERAGENT_TEST_HELPER").expect("native helper"),
+    );
+    layeragent_tools::git::configure_helper(helper.clone())?;
+    let native = Arc::new(layeragent_sandbox::NativeSandbox::new(helper));
+    let mut cfg = config();
+    cfg.auto_skills = false;
+    let engine = Engine::with_components(
+        home.path().into(),
+        "default".into(),
+        cfg,
+        Arc::new(PanicModel),
+        native.clone(),
+    )?;
+    let scope = Scope::local();
+    let store = engine.store(&scope).await?;
+    let project = workspace.path().to_string_lossy().into_owned();
+    let task = match store
+        .create_task_with_execution(
+            &scope,
+            &project,
+            None,
+            "panic fixture",
+            "local",
+            &new_id(),
+            &"a".repeat(64),
+            EffortLevel::Auto,
+            RunMode::Normal,
+            false,
+            ExecutionMode::Individual,
+            None,
+        )
+        .await?
+    {
+        layeragent_storage::TaskCreate::Created(task)
+        | layeragent_storage::TaskCreate::Replayed(task) => task,
+    };
+    let owner = format!("{}:{}:{}", scope.tenant, scope.principal, task.id);
+    let terminal = engine.tools.terminals.start(
+        &native,
+        ExecRequest {
+            argv: vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()],
+            workspace: workspace.path().into(),
+            policy: Default::default(),
+            stdin: None,
+        },
+        owner.clone(),
+        CancellationToken::new(),
+    )?;
+    let terminal_id = terminal["pty_id"].as_str().unwrap();
+    assert!(engine.tools.terminals.read(terminal_id, &owner).is_ok());
+    let result = engine
+        .run_bound(
+            scope.clone(),
+            RunRequest {
+                session_id: None,
+                workspace: Some(project),
+                prompt: "panic fixture".into(),
+                model: None,
+                effort: Default::default(),
+                bridge: false,
+                mode: RunMode::Normal,
+                execution: ExecutionMode::Individual,
+                cooperative: None,
+                budget_usd: None,
+            },
+            CancellationToken::new(),
+            task.id.clone(),
+        )
+        .await;
+    assert!(result.is_err());
+    assert!(engine.tools.terminals.read(terminal_id, &owner).is_err());
+    assert!(!engine.cancel(&scope, &task.id)?);
+    assert_eq!(
+        serde_json::to_value(store.task(&scope, &task.id).await?)?["state"],
+        "failed"
+    );
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    Ok(())
+}
 #[async_trait]
 impl LanguageModel for FixtureModel {
     async fn infer(
@@ -126,16 +227,22 @@ async fn repository_instructions_cannot_grant_revoked_write_authority() -> Resul
     cfg.policy.write = false;
     cfg.policy.shell = false;
     cfg.policy.network = false;
-    let engine = Engine::with_components(
-        home.path().into(),
-        "default".into(),
-        cfg,
-        Arc::new(FixtureModel),
-        Arc::new(FixtureSandbox {
-            calls: calls.clone(),
-        }),
-    )?;
-    let error = engine
+    let engine = {
+        let helper =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/layeragent");
+        layeragent_tools::git::configure_helper(helper)?;
+        Engine::with_components(
+            home.path().into(),
+            "default".into(),
+            cfg,
+            Arc::new(FixtureModel),
+            Arc::new(FixtureSandbox {
+                calls: calls.clone(),
+            }),
+        )
+    }?;
+    // The undeclared call is refused as a tool error; the turn continues.
+    let result = engine
         .run(
             Scope::local(),
             RunRequest {
@@ -152,9 +259,32 @@ async fn repository_instructions_cannot_grant_revoked_write_authority() -> Resul
             },
             CancellationToken::new(),
         )
-        .await
-        .expect_err("model write must be rejected");
-    assert!(error.to_string().contains("permission revoked"));
+        .await?;
+    let history = engine
+        .store(&Scope::local())
+        .await?
+        .history(&result.session_id)
+        .await?;
+    let refusal = history
+        .iter()
+        .find(|m| m.role == "tool")
+        .expect("tool result");
+    assert!(
+        refusal.content.contains("unknown or unavailable tool"),
+        "{}",
+        refusal.content
+    );
+    let events = engine
+        .store(&Scope::local())
+        .await?
+        .events(&result.session_id, 0)
+        .await?;
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == "tool_rejected" && e.data["tool"] == "write_file")
+    );
+    assert!(!events.iter().any(|e| e.kind == "tool_started"));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(!workspace.path().join("agent.txt").exists());
     Ok(())
@@ -200,15 +330,20 @@ async fn authorized_execution_keeps_original_arguments_while_durable_copies_are_
     let home = tempfile::tempdir()?;
     let workspace = tempfile::tempdir()?;
     let calls = Arc::new(AtomicUsize::new(0));
-    let engine = Engine::with_components(
-        home.path().into(),
-        "default".into(),
-        config(),
-        Arc::new(ExactSecretArguments),
-        Arc::new(FixtureSandbox {
-            calls: calls.clone(),
-        }),
-    )?;
+    let engine = {
+        let helper =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/layeragent");
+        layeragent_tools::git::configure_helper(helper)?;
+        Engine::with_components(
+            home.path().into(),
+            "default".into(),
+            config(),
+            Arc::new(ExactSecretArguments),
+            Arc::new(FixtureSandbox {
+                calls: calls.clone(),
+            }),
+        )
+    }?;
     let result = engine
         .run(
             Scope::local(),
@@ -247,15 +382,20 @@ async fn authorized_execution_keeps_original_arguments_while_durable_copies_are_
 async fn permission_reload_cancels_active_and_queued_turns() -> Result<()> {
     let home = tempfile::tempdir()?;
     let workspace = tempfile::tempdir()?;
-    let engine = Engine::with_components(
-        home.path().into(),
-        "default".into(),
-        config(),
-        Arc::new(FixtureModel),
-        Arc::new(FixtureSandbox {
-            calls: Arc::new(AtomicUsize::new(0)),
-        }),
-    )?;
+    let engine = {
+        let helper =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/layeragent");
+        layeragent_tools::git::configure_helper(helper)?;
+        Engine::with_components(
+            home.path().into(),
+            "default".into(),
+            config(),
+            Arc::new(FixtureModel),
+            Arc::new(FixtureSandbox {
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+        )
+    }?;
     let request = RunRequest {
         session_id: None,
         workspace: Some(workspace.path().to_string_lossy().into()),
@@ -332,15 +472,20 @@ async fn complete_turn_persists_replays_and_preserves_user_changes() -> Result<(
     let workspace = tempfile::tempdir()?;
     std::fs::write(workspace.path().join("user.txt"), "uncommitted user work")?;
     let calls = Arc::new(AtomicUsize::new(0));
-    let engine = Engine::with_components(
-        home.path().into(),
-        "default".into(),
-        config(),
-        Arc::new(FixtureModel),
-        Arc::new(FixtureSandbox {
-            calls: calls.clone(),
-        }),
-    )?;
+    let engine = {
+        let helper =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/layeragent");
+        layeragent_tools::git::configure_helper(helper)?;
+        Engine::with_components(
+            home.path().into(),
+            "default".into(),
+            config(),
+            Arc::new(FixtureModel),
+            Arc::new(FixtureSandbox {
+                calls: calls.clone(),
+            }),
+        )
+    }?;
     let result = engine
         .run(
             Scope::local(),
@@ -411,15 +556,20 @@ async fn complete_turn_persists_replays_and_preserves_user_changes() -> Result<(
 async fn cancellation_seals_turn_and_keeps_history() -> Result<()> {
     let home = tempfile::tempdir()?;
     let workspace = tempfile::tempdir()?;
-    let engine = Engine::with_components(
-        home.path().into(),
-        "default".into(),
-        config(),
-        Arc::new(FixtureModel),
-        Arc::new(FixtureSandbox {
-            calls: Arc::new(AtomicUsize::new(0)),
-        }),
-    )?;
+    let engine = {
+        let helper =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/layeragent");
+        layeragent_tools::git::configure_helper(helper)?;
+        Engine::with_components(
+            home.path().into(),
+            "default".into(),
+            config(),
+            Arc::new(FixtureModel),
+            Arc::new(FixtureSandbox {
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+        )
+    }?;
     let mut events = engine.events.subscribe();
     let cancel = CancellationToken::new();
     let e = engine.clone();
@@ -499,15 +649,20 @@ async fn recovery_reports_unknown_without_reexecuting_a_tool() -> Result<()> {
         .tool_claim("old-turn", &call.id, &call.name, &call.arguments)
         .await?;
     let calls = Arc::new(AtomicUsize::new(0));
-    let engine = Engine::with_components(
-        home.path().into(),
-        "default".into(),
-        config(),
-        Arc::new(FixtureModel),
-        Arc::new(FixtureSandbox {
-            calls: calls.clone(),
-        }),
-    )?;
+    let engine = {
+        let helper =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/layeragent");
+        layeragent_tools::git::configure_helper(helper)?;
+        Engine::with_components(
+            home.path().into(),
+            "default".into(),
+            config(),
+            Arc::new(FixtureModel),
+            Arc::new(FixtureSandbox {
+                calls: calls.clone(),
+            }),
+        )
+    }?;
     let reopened = engine.store(&Scope::local()).await?;
     reopened.reconcile_history(&session.id).await?;
     assert!(
@@ -545,13 +700,18 @@ impl Sandbox for LeakySandbox {
 async fn tool_output_secrets_never_reach_history_or_events() -> Result<()> {
     let home = tempfile::tempdir()?;
     let workspace = tempfile::tempdir()?;
-    let engine = Engine::with_components(
-        home.path().into(),
-        "default".into(),
-        config(),
-        Arc::new(FixtureModel),
-        Arc::new(LeakySandbox),
-    )?;
+    let engine = {
+        let helper =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/layeragent");
+        layeragent_tools::git::configure_helper(helper)?;
+        Engine::with_components(
+            home.path().into(),
+            "default".into(),
+            config(),
+            Arc::new(FixtureModel),
+            Arc::new(LeakySandbox),
+        )
+    }?;
     let result = engine
         .run(
             Scope::local(),
@@ -639,13 +799,18 @@ async fn shell_output_streams_as_redacted_events_before_completion() -> Result<(
     let workspace = tempfile::tempdir()?;
     let mut cfg = config();
     cfg.policy.shell = true;
-    let engine = Engine::with_components(
-        home.path().into(),
-        "default".into(),
-        cfg,
-        Arc::new(ShellModel),
-        Arc::new(StreamingSandbox),
-    )?;
+    let engine = {
+        let helper =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/layeragent");
+        layeragent_tools::git::configure_helper(helper)?;
+        Engine::with_components(
+            home.path().into(),
+            "default".into(),
+            cfg,
+            Arc::new(ShellModel),
+            Arc::new(StreamingSandbox),
+        )
+    }?;
     let result = engine
         .run(
             Scope::local(),
@@ -804,15 +969,20 @@ fn orchestrated_engine(
     let workspace = tempfile::tempdir()?;
     let mut cfg = config();
     tweak(&mut cfg);
-    let engine = Engine::with_components(
-        home.path().into(),
-        "default".into(),
-        cfg,
-        model,
-        Arc::new(FixtureSandbox {
-            calls: Arc::new(AtomicUsize::new(0)),
-        }),
-    )?;
+    let engine = {
+        let helper =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/layeragent");
+        layeragent_tools::git::configure_helper(helper)?;
+        Engine::with_components(
+            home.path().into(),
+            "default".into(),
+            cfg,
+            model,
+            Arc::new(FixtureSandbox {
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+        )
+    }?;
     Ok((engine, home, workspace))
 }
 fn delegate(workspace: &tempfile::TempDir, prompt: &str) -> RunRequest {
@@ -970,6 +1140,42 @@ async fn cancelling_the_parent_cancels_and_reaps_children() -> Result<()> {
 }
 
 #[tokio::test]
+async fn child_timeout_retires_its_turn_and_active_state() -> Result<()> {
+    let (engine, _home, ws) = orchestrated_engine(Default::default(), |c| {
+        c.agents.child_timeout_secs = 1;
+    })?;
+    let scope = Scope::local();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(25),
+        engine.run(
+            scope.clone(),
+            delegate(&ws, "delegate child:hang"),
+            CancellationToken::new(),
+        ),
+    )
+    .await??;
+    let store = engine.store(&scope).await?;
+    let rows = store
+        .read(|c| {
+            let mut query = c.prepare("SELECT id, state FROM turns")?;
+            Ok(query
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?)
+        })
+        .await?;
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|(_, state)| state == "interrupted"));
+    for (turn, state) in rows {
+        assert!(
+            ["completed", "interrupted", "failed"].contains(&state.as_str()),
+            "{state}"
+        );
+        assert!(!engine.cancel(&scope, &turn)?);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn children_cannot_delegate_beyond_the_configured_depth() -> Result<()> {
     let (engine, _home, ws) = orchestrated_engine(Default::default(), |c| c.agents.max_depth = 1)?;
     // A child of depth 1 is not offered delegation tools at all.
@@ -1014,6 +1220,33 @@ async fn writable_child_works_in_an_isolated_worktree_and_returns_a_patch() -> R
     std::fs::write(ws.path().join("base.txt"), "base")?;
     git(&["add", "base.txt"]);
     git(&["commit", "-qm", "base"]);
+    let mut events = engine.events.subscribe();
+    let approver_engine = engine.clone();
+    let approver = tokio::spawn(async move {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async move {
+            loop {
+                let (scope, event) = events.recv().await?;
+                if event.kind == "approval_required" {
+                    assert_eq!(event.data["call"]["name"], "spawn_agent");
+                    let decision = layeragent_protocol::task::ApprovalDecision {
+                        allow: true,
+                        expected_revision: event.data["expected_revision"].as_i64().unwrap(),
+                        arguments_hash: event.data["arguments_hash"].as_str().unwrap().into(),
+                    };
+                    approver_engine
+                        .approve(
+                            &scope,
+                            None,
+                            event.data["approval_id"].as_str().unwrap(),
+                            &decision,
+                        )
+                        .await?;
+                    return Ok::<_, anyhow::Error>(());
+                }
+            }
+        })
+        .await?
+    });
     let result = engine
         .run(
             Scope::local(),
@@ -1021,6 +1254,7 @@ async fn writable_child_works_in_an_isolated_worktree_and_returns_a_patch() -> R
             CancellationToken::new(),
         )
         .await?;
+    approver.await??;
     assert!(
         result.text.contains("agent.txt") || result.text.contains("patch"),
         "{}",
@@ -1067,15 +1301,20 @@ impl LanguageModel for WriteThenFail {
 async fn file_changes_are_reported_per_tool_call_and_survive_a_failed_turn() -> Result<()> {
     let home = tempfile::tempdir()?;
     let workspace = tempfile::tempdir()?;
-    let engine = Engine::with_components(
-        home.path().into(),
-        "default".into(),
-        config(),
-        Arc::new(WriteThenFail),
-        Arc::new(FixtureSandbox {
-            calls: Arc::new(AtomicUsize::new(0)),
-        }),
-    )?;
+    let engine = {
+        let helper =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/layeragent");
+        layeragent_tools::git::configure_helper(helper)?;
+        Engine::with_components(
+            home.path().into(),
+            "default".into(),
+            config(),
+            Arc::new(WriteThenFail),
+            Arc::new(FixtureSandbox {
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+        )
+    }?;
     let outcome = engine
         .run(
             Scope::local(),
@@ -1180,15 +1419,20 @@ async fn session_controls_are_audited_and_auto_compaction_preserves_canonical_hi
     cfg.policy.shell = false;
     cfg.auto_skills = false;
     cfg.policy.allowed_tools = vec!["context_status".into(), "compact_context".into()];
-    let engine = Engine::with_components(
-        home.path().into(),
-        "default".into(),
-        cfg,
-        Arc::new(SessionControlsModel(AtomicUsize::new(0))),
-        Arc::new(FixtureSandbox {
-            calls: calls.clone(),
-        }),
-    )?;
+    let engine = {
+        let helper =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/layeragent");
+        layeragent_tools::git::configure_helper(helper)?;
+        Engine::with_components(
+            home.path().into(),
+            "default".into(),
+            cfg,
+            Arc::new(SessionControlsModel(AtomicUsize::new(0))),
+            Arc::new(FixtureSandbox {
+                calls: calls.clone(),
+            }),
+        )
+    }?;
     let scope = Scope::local();
     let store = engine.store(&scope).await?;
     let session = store
@@ -1291,15 +1535,20 @@ async fn auto_effort_does_not_stop_a_turn_below_the_configured_output_ceiling() 
     cfg.max_output_tokens = 4_096;
     cfg.max_rounds = 16;
     cfg.policy.allowed_tools = vec!["context_status".into()];
-    let engine = Engine::with_components(
-        home.path().into(),
-        "default".into(),
-        cfg,
-        Arc::new(LargeFirstOutputModel(AtomicUsize::new(0))),
-        Arc::new(FixtureSandbox {
-            calls: Arc::new(AtomicUsize::new(0)),
-        }),
-    )?;
+    let engine = {
+        let helper =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/layeragent");
+        layeragent_tools::git::configure_helper(helper)?;
+        Engine::with_components(
+            home.path().into(),
+            "default".into(),
+            cfg,
+            Arc::new(LargeFirstOutputModel(AtomicUsize::new(0))),
+            Arc::new(FixtureSandbox {
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+        )
+    }?;
     let result = engine
         .run(
             Scope::local(),
@@ -1382,15 +1631,20 @@ async fn a_turn_is_charged_the_cache_prices_of_its_cached_tokens() -> Result<()>
     model.output_per_million = Some(15.0);
     model.cache_read_per_million = Some(0.3);
     model.cache_write_per_million = Some(3.75);
-    let engine = Engine::with_components(
-        home.path().into(),
-        "default".into(),
-        cfg,
-        Arc::new(CachingModel(AtomicUsize::new(0))),
-        Arc::new(FixtureSandbox {
-            calls: Arc::new(AtomicUsize::new(0)),
-        }),
-    )?;
+    let engine = {
+        let helper =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/layeragent");
+        layeragent_tools::git::configure_helper(helper)?;
+        Engine::with_components(
+            home.path().into(),
+            "default".into(),
+            cfg,
+            Arc::new(CachingModel(AtomicUsize::new(0))),
+            Arc::new(FixtureSandbox {
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+        )
+    }?;
     let result = engine
         .run(
             Scope::local(),
@@ -1421,5 +1675,284 @@ async fn a_turn_is_charged_the_cache_prices_of_its_cached_tokens() -> Result<()>
         result.cost_usd,
         first + second
     );
+    Ok(())
+}
+
+struct SummaryFixture {
+    invalid: bool,
+}
+#[async_trait]
+impl LanguageModel for SummaryFixture {
+    async fn infer(
+        &self,
+        _: &Config,
+        selected: &str,
+        messages: &[Message],
+        tools: &[ToolDefinition],
+        _: CancellationToken,
+        _: mpsc::Sender<Delta>,
+    ) -> Result<Completion> {
+        assert!(tools.is_empty(), "summarization cannot execute tools");
+        if self.invalid {
+            return Ok(Completion {
+                text: "invalid summary".into(),
+                ..Default::default()
+            });
+        }
+        let seq = messages
+            .iter()
+            .filter_map(|m| serde_json::from_str::<serde_json::Value>(&m.content).ok())
+            .filter_map(|v| v["sequence"].as_i64())
+            .collect::<Vec<_>>();
+        Ok(Completion{text:json!({"objective":"maintain API","requirements":["keep old API"],"decisions":["SQLite"],"completed":[],"pending":["test"],"blockers":[],"files":["app.py"],"source_sequences":seq}).to_string(),usage:Usage{input_tokens:100,output_tokens:100,..Default::default()},model:selected.into(),..Default::default()})
+    }
+}
+#[tokio::test]
+async fn semantic_checkpoints_survive_multiple_compactions_model_switch_and_restart() -> Result<()>
+{
+    let home = tempfile::tempdir()?;
+    let workspace = tempfile::tempdir()?;
+    let mut cfg = config();
+    cfg.models
+        .insert("other".into(), cfg.models["fixture"].clone());
+    let scope = Scope::local();
+    let engine = {
+        let helper =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/layeragent");
+        layeragent_tools::git::configure_helper(helper)?;
+        Engine::with_components(
+            home.path().into(),
+            "default".into(),
+            cfg.clone(),
+            Arc::new(SummaryFixture { invalid: false }),
+            Arc::new(FixtureSandbox {
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+        )
+    }?;
+    let store = engine.store(&scope).await?;
+    let session = store
+        .create_session(&scope.principal, workspace.path())
+        .await?;
+    store
+        .message(
+            &session.id,
+            &Message::text("user", "keep old API; use SQLite"),
+        )
+        .await?;
+    for i in 0..3 {
+        store
+            .message(
+                &session.id,
+                &Message::text("assistant", format!("step {i}")),
+            )
+            .await?;
+        if i == 1 {
+            store
+                .set_session_model(&session.id, &scope.principal, Some("other".into()))
+                .await?;
+        }
+        let cp = engine
+            .compact_session(scope.clone(), session.id.clone())
+            .await?;
+        assert_eq!(cp["kind"], "semantic");
+        assert!(cp["summary"].as_str().unwrap().contains("keep old API"));
+        assert_eq!(cp["model"], if i == 0 { "fixture" } else { "other" });
+    }
+    let count = store.history(&session.id).await?.len();
+    drop(engine);
+    drop(store);
+    let engine = {
+        let helper =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/layeragent");
+        layeragent_tools::git::configure_helper(helper)?;
+        Engine::with_components(
+            home.path().into(),
+            "default".into(),
+            cfg,
+            Arc::new(SummaryFixture { invalid: true }),
+            Arc::new(FixtureSandbox {
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+        )
+    }?;
+    let store = engine.store(&scope).await?;
+    assert_eq!(store.history(&session.id).await?.len(), count);
+    store
+        .message(&session.id, &Message::text("assistant", "new work"))
+        .await?;
+    let cp = engine
+        .compact_session(scope.clone(), session.id.clone())
+        .await?;
+    assert_eq!(cp["kind"], "mechanical");
+    assert!(cp["summary"].as_str().unwrap().contains("keep old API"));
+    let events = store.events(&session.id, 0).await?;
+    assert!(events.iter().any(|e| e.kind == "compaction_degraded"));
+    Ok(())
+}
+
+/// Mistakes in the model's own calls come back as tool errors; the turn goes on.
+struct MistakenCallsModel;
+#[async_trait]
+impl LanguageModel for MistakenCallsModel {
+    async fn infer(
+        &self,
+        _: &Config,
+        _: &str,
+        messages: &[Message],
+        _: &[ToolDefinition],
+        _: CancellationToken,
+        _: mpsc::Sender<Delta>,
+    ) -> Result<Completion> {
+        if messages.last().is_some_and(|m| m.role == "tool") {
+            return Ok(Completion {
+                text: "recovered".into(),
+                ..Default::default()
+            });
+        }
+        let call = |name: &str, arguments: serde_json::Value| ToolCall {
+            provider_data: serde_json::Value::Null,
+            id: new_id(),
+            name: name.into(),
+            arguments,
+        };
+        Ok(Completion {
+            calls: vec![
+                call("no_such_tool", json!({})),
+                call(
+                    "read_file",
+                    json!({layeragent_providers::INVALID_ARGUMENTS_KEY: "{\"path\": nope"}),
+                ),
+                call(
+                    "git_commit",
+                    json!({"message":"commit without a repository"}),
+                ),
+            ],
+            ..Default::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn unknown_tools_invalid_arguments_and_missing_repository_do_not_abort_the_turn() -> Result<()>
+{
+    let home = tempfile::tempdir()?;
+    let workspace = tempfile::tempdir()?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut cfg = config();
+    cfg.policy.write = true;
+    let engine = {
+        let helper =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/layeragent");
+        layeragent_tools::git::configure_helper(helper)?;
+        Engine::with_components(
+            home.path().into(),
+            "default".into(),
+            cfg,
+            Arc::new(MistakenCallsModel),
+            Arc::new(FixtureSandbox {
+                calls: calls.clone(),
+            }),
+        )
+    }?;
+    let result = engine
+        .run(
+            Scope::local(),
+            RunRequest {
+                session_id: None,
+                workspace: Some(workspace.path().to_string_lossy().into()),
+                prompt: "commit".into(),
+                model: None,
+                effort: Default::default(),
+                bridge: false,
+                mode: Default::default(),
+                execution: Default::default(),
+                cooperative: None,
+                budget_usd: None,
+            },
+            CancellationToken::new(),
+        )
+        .await?;
+    assert_eq!(result.text, "recovered");
+    let store = engine.store(&Scope::local()).await?;
+    let results: Vec<_> = store
+        .history(&result.session_id)
+        .await?
+        .into_iter()
+        .filter(|m| m.role == "tool")
+        .map(|m| m.content)
+        .collect();
+    assert_eq!(results.len(), 3, "{results:?}");
+    assert!(results[0].contains("unknown or unavailable tool"));
+    assert!(results[1].contains("not valid JSON"));
+    assert!(
+        results[2].contains("not a Git repository"),
+        "{}",
+        results[2]
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    // No operator approval was requested for an action that cannot be reviewed.
+    let events = store.events(&result.session_id, 0).await?;
+    assert!(!events.iter().any(|e| e.kind == "approval_required"));
+    assert_eq!(
+        events.iter().filter(|e| e.kind == "tool_rejected").count(),
+        3
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_redacted_operator_prompt_is_reported_without_its_secret() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let workspace = tempfile::tempdir()?;
+    let engine = {
+        let helper =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/layeragent");
+        layeragent_tools::git::configure_helper(helper)?;
+        Engine::with_components(
+            home.path().into(),
+            "default".into(),
+            config(),
+            Arc::new(MistakenCallsModel),
+            Arc::new(FixtureSandbox {
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+        )
+    }?;
+    let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    let mut runs = Vec::new();
+    for prompt in [format!("use token {secret}"), "plain request".to_string()] {
+        let result = engine
+            .run(
+                Scope::local(),
+                RunRequest {
+                    session_id: None,
+                    workspace: Some(workspace.path().to_string_lossy().into()),
+                    prompt,
+                    model: None,
+                    effort: Default::default(),
+                    bridge: false,
+                    mode: Default::default(),
+                    execution: Default::default(),
+                    cooperative: None,
+                    budget_usd: None,
+                },
+                CancellationToken::new(),
+            )
+            .await?;
+        runs.push(
+            engine
+                .store(&Scope::local())
+                .await?
+                .events(&result.session_id, 0)
+                .await?,
+        );
+    }
+    let notice = runs[0]
+        .iter()
+        .find(|e| e.kind == "prompt_redacted")
+        .expect("prompt_redacted event");
+    assert!(!notice.data.to_string().contains(secret));
+    assert!(!runs[1].iter().any(|e| e.kind == "prompt_redacted"));
     Ok(())
 }

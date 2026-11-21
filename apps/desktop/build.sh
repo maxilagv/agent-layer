@@ -23,7 +23,7 @@ usage() {
 require_frontend() {
   if [ ! -d "${frontend_dist}" ]; then
     echo "error: the frontend bundle is missing: ${frontend_dist}" >&2
-    echo "       build it first:  (cd ../../frontend && npm install && npm run build)" >&2
+    echo "       build it first:  (cd ../../frontend && npm ci && npm run build)" >&2
     exit 1
   fi
 }
@@ -31,17 +31,12 @@ require_frontend() {
 case "${mode}" in
   dev)
     echo "==> compiling the desktop shell"
-    (cd "${tauri_dir}" && cargo build)
+    (cd "${tauri_dir}" && cargo build --locked)
     ;;
   bundle)
     require_frontend
     echo "==> building the desktop bundle"
-    if command -v cargo-tauri >/dev/null 2>&1; then
-      (cd "${tauri_dir}" && cargo tauri build)
-    else
-      echo "error: the Tauri CLI is missing; install it with: cargo install tauri-cli --version '^2'" >&2
-      exit 1
-    fi
+    (cd "${here}" && npm ci --no-audit --no-fund && npm run build -- -- --locked)
     ;;
   *)
     usage

@@ -68,7 +68,7 @@ def main():
     environment['PATH'] = str(pathlib.Path(node).parent) + os.pathsep + environment.get('PATH', '')
     if not (frontend / 'node_modules').exists():
         install = subprocess.run(
-            [npm, 'install', '--no-audit', '--no-fund'],
+            [npm, 'ci', '--no-audit', '--no-fund'],
             cwd=frontend,
             env=environment,
             capture_output=True,

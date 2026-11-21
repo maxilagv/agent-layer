@@ -8,6 +8,36 @@ pub struct Command {
 
 pub const COMMANDS: &[Command] = &[
     Command {
+        name: "/team consult",
+        aliases: &["/consulta"],
+        usage: "/team consult",
+        help: "Leer el estado y preguntar por un miembro",
+    },
+    Command {
+        name: "/team messages",
+        aliases: &["/mensajes"],
+        usage: "/team messages",
+        help: "Seguir la conversación del equipo",
+    },
+    Command {
+        name: "/team message",
+        aliases: &["/nota"],
+        usage: "/team message MIEMBRO TEXTO",
+        help: "Dejar una sugerencia para la próxima lectura del miembro",
+    },
+    Command {
+        name: "/state",
+        aliases: &[],
+        usage: "/state",
+        help: "Consultar decisiones y pendientes persistentes",
+    },
+    Command {
+        name: "/model",
+        aliases: &["/modelo"],
+        usage: "/model [alias]",
+        help: "Buscar y elegir el modelo de las próximas tareas",
+    },
+    Command {
         name: "/help",
         aliases: &["/ayuda", "/?"],
         usage: "/help",
@@ -41,7 +71,7 @@ pub const COMMANDS: &[Command] = &[
         name: "/compact",
         aliases: &[],
         usage: "/compact",
-        help: "Guardar checkpoint mecánico",
+        help: "Compactar contexto dentro del presupuesto",
     },
     Command {
         name: "/effort",
@@ -58,7 +88,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "/build",
         aliases: &[],
-        usage: "/build [notas]",
+        usage: "/build [--allow-write] [notas]",
         help: "Construir el plan aprobado de docs/plan/",
     },
     Command {
@@ -75,9 +105,9 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "/team",
-        aliases: &[],
-        usage: "/team [start|attach|members|messages|work|findings|objections|evidence|decisions|show|message|pause|resume|close|cancel|priority|export|toggle]",
-        help: "Inspeccionar y dirigir un equipo",
+        aliases: &["/equipo"],
+        usage: "/team [start|attach|consult|members|messages|work|findings|objections|evidence|decisions|show|message|pause|resume|close|cancel|priority|export|toggle]",
+        help: "Abrir o cerrar el panel del equipo",
     },
 ];
 
@@ -100,8 +130,9 @@ pub fn canonical(input: &str) -> String {
 pub fn complete(prefix: &str) -> Option<&'static str> {
     COMMANDS
         .iter()
-        .find(|c| c.name.starts_with(prefix))
-        .map(|c| c.name)
+        .flat_map(|c| std::iter::once(c.name).chain(c.aliases.iter().copied()))
+        .filter(|name| name.starts_with(prefix))
+        .min_by_key(|name| name.len())
 }
 
 #[cfg(test)]

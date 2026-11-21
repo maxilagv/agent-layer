@@ -3,8 +3,7 @@
 //! Order: explicit `browser.executable`, a previously downloaded managed copy, a system
 //! Chrome/Chromium/Edge/Brave, then (if allowed) a one-time download of Chrome for Testing
 //! into the LayerAgent home. The download is HTTPS-only from Google's official host; the
-//! archive's SHA-256 is recorded next to it for later comparison, since the host publishes
-//! no checksums to verify against.
+//! archive is checked against the release-pinned SHA-256 before unpacking.
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
@@ -14,8 +13,10 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-const MANIFEST: &str = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
-const ALLOWED_HOSTS: [&str; 2] = ["storage.googleapis.com", "edgedl.me.gvt1.com"];
+const PINNED_VERSION: &str = "157.0.8103.78";
+const PINNED_LINUX_SHA256: &str =
+    "9223832977a13db3646201b1341c1f9cf08afa3ceae92540116d7b0c062364fb";
+const ALLOWED_HOSTS: [&str; 1] = ["storage.googleapis.com"];
 const MAX_ARCHIVE: u64 = 600 * 1024 * 1024;
 const MAX_UNPACKED: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_ENTRIES: usize = 20_000;
@@ -155,6 +156,12 @@ fn check_download_url(url: &str) -> Result<()> {
         "unexpected browser download host {:?}",
         parsed.host_str()
     );
+    ensure!(
+        parsed.path().starts_with("/chrome-for-testing-public/")
+            && parsed.query().is_none()
+            && parsed.fragment().is_none(),
+        "unexpected browser download bucket"
+    );
     Ok(())
 }
 
@@ -173,27 +180,14 @@ pub async fn install(home: &Path) -> Result<PathBuf> {
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(900))
         .build()?;
-    let manifest: serde_json::Value = client
-        .get(MANIFEST)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    let stable = &manifest["channels"]["Stable"];
-    let version = stable["version"]
-        .as_str()
-        .context("manifest has no stable version")?;
     ensure!(
-        version.chars().all(|c| c.is_ascii_digit() || c == '.'),
-        "unexpected version string"
+        key == "linux64",
+        "managed download is only qualified for Linux x86_64"
     );
-    let url = stable["downloads"]["chrome"]
-        .as_array()
-        .and_then(|list| list.iter().find(|d| d["platform"] == key))
-        .and_then(|d| d["url"].as_str())
-        .context("manifest has no download for this platform")?
-        .to_string();
+    let version = PINNED_VERSION;
+    let url = format!(
+        "https://storage.googleapis.com/chrome-for-testing-public/{version}/linux64/chrome-linux64.zip"
+    );
     check_download_url(&url)?;
     let root = managed_root(home);
     std::fs::create_dir_all(&root)?;
@@ -257,6 +251,10 @@ async fn download_and_unpack(
     file.flush()?;
     drop(file);
     let digest = hex::encode(hasher.finalize());
+    ensure!(
+        version == PINNED_VERSION && digest == PINNED_LINUX_SHA256,
+        "browser archive checksum differs from pinned release"
+    );
     std::fs::write(
         dir.join("SOURCE"),
         format!("{url}\nversion {version}\nsha256 {digest}\n"),

@@ -335,13 +335,18 @@ async fn a_later_team_starts_from_what_earlier_ones_ruled_out() -> Result<()> {
         .to_string_lossy()
         .into_owned();
     let model = Arc::new(TeamModel::default());
-    let engine = Engine::with_components(
-        home.path().into(),
-        "default".into(),
-        config(),
-        model.clone(),
-        Arc::new(NoopSandbox),
-    )?;
+    let engine = {
+        let helper =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/layeragent");
+        layeragent_tools::git::configure_helper(helper)?;
+        Engine::with_components(
+            home.path().into(),
+            "default".into(),
+            config(),
+            model.clone(),
+            Arc::new(NoopSandbox),
+        )
+    }?;
     let scope = Scope::local();
     let store = engine.store(&scope).await?;
     earlier_team(&store, &scope, &project).await?;

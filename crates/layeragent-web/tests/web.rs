@@ -74,7 +74,22 @@ async fn a_browser_needs_the_one_time_code_and_then_a_csrf_token() {
         profile,
         home.path().join("dist"),
     );
+    std::fs::create_dir_all(&config.assets).unwrap();
+    std::fs::write(config.assets.join("index.html"), "trusted frontend").unwrap();
     let (app, code) = build(&config).unwrap();
+    std::fs::write(config.assets.join("index.html"), "replaced frontend").unwrap();
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/", "127.0.0.1:9473", None))
+        .await
+        .unwrap();
+    assert_eq!(
+        axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap()
+            .as_ref(),
+        b"trusted frontend"
+    );
 
     // An unauthenticated read is refused.
     let response = app
@@ -195,6 +210,41 @@ async fn a_browser_needs_the_one_time_code_and_then_a_csrf_token() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 
+    // A cookie disclosed to a different local port cannot retrieve the tab secret.
+    for path in ["/api/bootstrap", "/api/sessions"] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header(header::HOST, "127.0.0.1:9473")
+                    .header(header::COOKIE, format!("layeragent_session={session_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/session")
+                .header(header::HOST, "127.0.0.1:9473")
+                .header(header::COOKIE, format!("layeragent_session={session_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(value.get("csrf_token").is_none());
     // An authenticated read succeeds and the security headers are present.
     let response = app
         .clone()
@@ -204,6 +254,7 @@ async fn a_browser_needs_the_one_time_code_and_then_a_csrf_token() {
                 .uri("/api/bootstrap")
                 .header(header::HOST, "127.0.0.1:9473")
                 .header(header::COOKIE, format!("layeragent_session={session_id}"))
+                .header("x-layeragent-csrf", &csrf)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -261,6 +312,7 @@ async fn a_browser_needs_the_one_time_code_and_then_a_csrf_token() {
                 .uri("/api/bootstrap")
                 .header(header::HOST, "127.0.0.1:9473")
                 .header(header::COOKIE, format!("layeragent_session={session_id}"))
+                .header("x-layeragent-csrf", &csrf)
                 .body(Body::empty())
                 .unwrap(),
         )

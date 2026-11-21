@@ -10,6 +10,7 @@ with private permissions; encrypted/hardware keys need a separate signing proces
 """
 import argparse
 import datetime
+import ctypes
 import hashlib
 import json
 import os
@@ -121,7 +122,15 @@ def snapshot(directory, archive):
 
 
 def temp_root():
-    path = pathlib.Path(tempfile.gettempdir()).resolve()
+    path = pathlib.Path('/dev/shm')
+    if not path.is_dir():
+        raise ValueError('signing requires a memory-backed /dev/shm temporary directory')
+    path = path.resolve()
+    # statfs starts with f_type on Linux. Keep ample aligned storage for the ABI.
+    metadata = (ctypes.c_long * 32)()
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.statfs(os.fsencode(path), ctypes.byref(metadata)) != 0 or metadata[0] != 0x01021994:
+        raise ValueError('signing temporary storage must be a verified tmpfs mount')
     if path == ROOT or ROOT in path.parents:
         raise ValueError('temporary directory must be outside the project')
     return path

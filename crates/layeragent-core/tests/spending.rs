@@ -243,16 +243,21 @@ async fn run(script: Script, budget: Option<f64>) -> Result<(Arc<Mutex<Seen>>, V
     if script == Script::Rules {
         cfg.policy.write = true;
     }
-    let engine = Engine::with_components(
-        home.path().into(),
-        "default".into(),
-        cfg,
-        Arc::new(Scripted {
-            script,
-            seen: seen.clone(),
-        }),
-        Arc::new(NoSandbox),
-    )?;
+    let engine = {
+        let helper =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/layeragent");
+        layeragent_tools::git::configure_helper(helper)?;
+        Engine::with_components(
+            home.path().into(),
+            "default".into(),
+            cfg,
+            Arc::new(Scripted {
+                script,
+                seen: seen.clone(),
+            }),
+            Arc::new(NoSandbox),
+        )
+    }?;
     let scope = Scope::local();
     let store = engine.store(&scope).await?;
     let project = workspace
@@ -281,6 +286,28 @@ async fn run(script: Script, budget: Option<f64>) -> Result<(Arc<Mutex<Seen>>, V
         TaskCreate::Created(task) | TaskCreate::Replayed(task) => task,
     };
     assert_eq!(task.budget_usd, budget);
+    let mut events = engine.events.subscribe();
+    let approver_engine = engine.clone();
+    let approver = tokio::spawn(async move {
+        while let Ok((scope, event)) = events.recv().await {
+            if event.kind == "approval_required" {
+                assert_eq!(event.data["call"]["name"], "spawn_agent");
+                approver_engine
+                    .approve(
+                        &scope,
+                        None,
+                        event.data["approval_id"].as_str().unwrap(),
+                        &layeragent_protocol::task::ApprovalDecision {
+                            allow: true,
+                            expected_revision: event.data["expected_revision"].as_i64().unwrap(),
+                            arguments_hash: event.data["arguments_hash"].as_str().unwrap().into(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+    });
     let result = engine
         .run_bound(
             scope.clone(),
@@ -300,6 +327,7 @@ async fn run(script: Script, budget: Option<f64>) -> Result<(Arc<Mutex<Seen>>, V
             task.id.clone(),
         )
         .await?;
+    approver.abort();
     let report = store.usage_report(&scope, &task.id).await?;
     std::mem::forget(home);
     std::mem::forget(workspace);

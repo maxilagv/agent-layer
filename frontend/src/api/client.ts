@@ -99,6 +99,8 @@ export interface ApiClient {
   projects(): Promise<Project[]>;
   sessions(project?: string): Promise<Session[]>;
   sessionEvents(id: string, after?: number): Promise<EventPage>;
+  sessionWorkState?(id: string): Promise<{state:{revision:number;items:Array<{kind:string;text:string;source_sequences:number[]}>}}>;
+
   tasks(after?: number): Promise<TaskPage>;
   createTask(req: NewTaskRequest): Promise<Task>;
   task(id: string): Promise<Task>;

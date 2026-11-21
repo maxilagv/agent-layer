@@ -308,7 +308,7 @@ fn step_provider(
     // Anthropic-compatible endpoints may not accept the marks.
     let prompt_cache =
         wire == Wire::Anthropic && base_url.starts_with("https://api.anthropic.com/");
-    let mut config = Config::load(home, profile).unwrap_or_default();
+    let mut config = Config::load(home, profile).context("existing configuration is invalid; repair it before setup; no configuration was overwritten")?;
     config.providers.insert(
         provider_name.clone(),
         Provider {
@@ -341,7 +341,7 @@ fn step_provider(
     config
         .validate()
         .context("the selected provider is not usable")?;
-    write_config(home, &config)?;
+    write_provider_config(home, profile, &config, &provider_name)?;
     state.steps.insert(
         "provider".into(),
         StepState::done(
@@ -544,13 +544,14 @@ async fn step_isolation(
             None,
         )
         .await;
+    let probe = format!("/tmp/layeragent-setup-{}", layeragent_protocol::new_id());
     let escape = sandbox
         .execute(
             layeragent_sandbox::ExecRequest {
                 argv: vec![
                     "/bin/sh".into(),
                     "-c".into(),
-                    "printf escaped > /tmp/layeragent-setup-escape".into(),
+                    format!("printf escaped > {probe}"),
                 ],
                 workspace: workspace.clone(),
                 policy: config.policy.clone(),
@@ -563,9 +564,9 @@ async fn step_isolation(
     let allowed_ok = allowed
         .as_ref()
         .is_ok_and(|output| output.code == Some(0) && output.stdout.contains("isolation-ok"));
-    let escaped = std::path::Path::new("/tmp/layeragent-setup-escape").exists();
+    let escaped = std::path::Path::new(&probe).exists();
     let escape_ok = escape.is_ok() && !escaped;
-    let _ = std::fs::remove_file("/tmp/layeragent-setup-escape");
+    let _ = std::fs::remove_file(&probe);
     if allowed_ok && escape_ok {
         state.steps.insert(
             "isolation".into(),
@@ -701,23 +702,47 @@ pub fn set_operator(
         toml::Value::try_from(&profile).context("the profile is not serializable")?,
     );
     private_dir(home)?;
-    let temporary = home.join(".config.toml.tmp");
-    std::fs::write(&temporary, toml::to_string_pretty(&table)?)?;
-    std::fs::rename(&temporary, &path)?;
+    layeragent_config::write_private_config(&path, &toml::to_string_pretty(&table)?)?;
     Ok(profile)
 }
 
-/// Writes the effective configuration atomically.
+/// Edit only the selected provider/model and primary in the selected layer.
+fn write_provider_config(
+    home: &Path,
+    profile: &str,
+    config: &Config,
+    provider: &str,
+) -> Result<()> {
+    private_dir(home)?;
+    let path = if profile == "default" {
+        home.join("config.toml")
+    } else {
+        private_dir(&home.join("profiles"))?;
+        home.join("profiles").join(format!("{profile}.toml"))
+    };
+    let raw = if path.exists() {
+        std::fs::read_to_string(&path)?
+    } else {
+        String::new()
+    };
+    let mut document = raw.parse::<toml_edit::DocumentMut>()?;
+    let selected = toml::to_string(config)?.parse::<toml_edit::DocumentMut>()?;
+    document["primary"] = selected["primary"].clone();
+    for table in ["providers", "models"] {
+        document[table][provider] = selected[table][provider].clone();
+    }
+    let mut file =
+        tempfile::NamedTempFile::new_in(path.parent().context("configuration directory")?)?;
+    use std::io::Write;
+    file.write_all(document.to_string().as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+#[cfg(test)]
 fn write_config(home: &Path, config: &Config) -> Result<()> {
     private_dir(home)?;
-    let path = home.join("config.toml");
-    let temporary = home.join(".config.toml.tmp");
-    // Serialize the whole document: a partial writer would silently drop
-    // fallbacks, prices, headers or MCP/channel definitions from an existing
-    // installation.
-    let body = toml::to_string_pretty(config).context("the configuration is not serializable")?;
-    std::fs::write(&temporary, body)?;
-    std::fs::rename(&temporary, &path)?;
+    std::fs::write(home.join("config.toml"), toml::to_string(config)?)?;
     Ok(())
 }
 

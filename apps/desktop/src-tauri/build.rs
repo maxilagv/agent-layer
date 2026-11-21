@@ -1,6 +1,6 @@
 // Build script for the LayerAgent desktop app.
 //
-// The frontend bundle lives outside this crate (`../../frontend/dist`) and is
+// The frontend bundle lives outside this crate (`../../../frontend/dist`) and is
 // produced by a separate build. The desktop crate must stay compilable while
 // that bundle is missing, so the missing directory is only reported as a
 // warning here: the assets are embedded by `tauri` when the `custom-protocol`
@@ -18,6 +18,7 @@ const COMMANDS: &[&str] = &[
     "list_tasks",
     "create_task",
     "task",
+    "get_task",
     "task_events",
     "cancel_task",
     "correct_task",
@@ -28,15 +29,17 @@ const COMMANDS: &[&str] = &[
     "usage",
     "config",
     "models",
+    "list_models",
     "mcp_capabilities",
     "daemon_status",
     "stop_daemon",
     "subscribe",
+    "unsubscribe",
 ];
 
 fn main() {
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
-    let frontend = Path::new(&manifest_dir).join("../../frontend/dist");
+    let frontend = Path::new(&manifest_dir).join("../../../frontend/dist");
     if !frontend.exists() {
         println!(
             "cargo:warning=frontend bundle not found; the desktop crate still compiles, \

@@ -1,7 +1,9 @@
+#![forbid(unsafe_code)]
 mod auth;
+pub mod mcp_oauth;
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
-pub use auth::{forget_api_key, login, logout, store_api_key};
+pub use auth::{credential as resolve_credential, forget_api_key, login, logout, store_api_key};
 use futures_util::StreamExt;
 use layeragent_config::{Config, Model, Provider, Wire};
 use layeragent_protocol::{Completion, Message, ToolCall, ToolDefinition, Usage, new_id};
@@ -74,6 +76,7 @@ impl Router {
     pub fn new() -> Result<Self> {
         Ok(Self {
             client: reqwest::Client::builder()
+                .no_proxy()
                 .connect_timeout(Duration::from_secs(15))
                 .timeout(Duration::from_secs(300))
                 .pool_idle_timeout(Duration::from_secs(90))
@@ -96,7 +99,6 @@ impl Router {
         admission: Option<&dyn ProviderAdmission>,
     ) -> Result<Completion> {
         let mut errors = vec![];
-        let estimated = estimate_tokens(messages, tools);
         for alias in std::iter::once(selected).chain(config.fallbacks.iter().map(String::as_str)) {
             ensure!(!cancel.is_cancelled(), "inference cancelled");
             if let Err(error) = config.require_model_egress(alias) {
@@ -107,10 +109,15 @@ impl Router {
                 .models
                 .get(alias)
                 .context("selected model is not configured")?;
-            if estimated > m.context_window * 4 / 5 {
-                errors.push(format!("{alias}: context does not fit"));
-                continue;
-            }
+            let compiled = match compile_window(messages, tools, m.context_window * 4 / 5) {
+                Ok(value) => value,
+                Err(error) => {
+                    errors.push(format!("{alias}: {error}"));
+                    continue;
+                }
+            };
+            let messages = compiled.as_slice();
+            let estimated = estimate_tokens(messages, tools);
             if let Some(cap) = config.max_cost_usd {
                 if m.input_per_million.is_none() {
                     errors.push(format!("{alias}: input price required for monetary budget"));
@@ -162,6 +169,21 @@ impl Router {
                 .filter(|levels| levels.contains(&config.default_effort))
                 .map(|_| config.default_effort);
             let result = tokio::select! {_=cancel.cancelled()=>bail!("inference cancelled"),r=self.request_admitted(p,m,alias,messages,tools,config.max_output_tokens,native_effort,(&attempt,alias),&stream,admission)=>r};
+            let result = if result
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.downcast_ref::<ContextOverflow>().is_some())
+            {
+                let smaller = compile_window(messages, tools, estimated * 3 / 4)?;
+                ensure!(
+                    smaller.len() < messages.len(),
+                    "context overflow cannot be recovered without removing pinned context"
+                );
+                let _ = stream.send(Delta { attempt: attempt.clone(), model: alias.into(), kind: "context_recompiled".into(), text: "Provider rejected context; retrying once with fewer complete history blocks".into() }).await;
+                tokio::select! { _=cancel.cancelled()=>bail!("inference cancelled"), r=self.request_admitted(p,m,alias,&smaller,tools,config.max_output_tokens,native_effort,(&attempt,alias),&stream,admission)=>r }
+            } else {
+                result
+            };
             match result {
                 Ok(mut completion) => {
                     if !m.tools && m.emulate_tools && !tools.is_empty() {
@@ -224,10 +246,12 @@ impl Router {
                     }
                     if !completion.provider_data.is_null() {
                         completion.provider_data["provider"] = json!(m.provider);
+                        completion.provider_data["model"] = json!(m.id);
                     }
                     for call in &mut completion.calls {
                         if !call.provider_data.is_null() {
                             call.provider_data["provider"] = json!(m.provider);
+                            call.provider_data["model"] = json!(m.id);
                         }
                     }
                     if completion.usage.input_tokens == 0 {
@@ -276,6 +300,56 @@ impl Router {
         bail!("no authorized provider available: {}", errors.join("; "))
     }
 }
+/// Preserve all system/work-state/checkpoint and user messages plus the newest
+/// assistant block. Only complete older assistant/tool batches may be omitted.
+fn compile_window(
+    messages: &[Message],
+    tools: &[ToolDefinition],
+    budget: u64,
+) -> Result<Vec<Message>> {
+    let mut result = messages.to_vec();
+    while estimate_tokens(&result, tools) > budget {
+        let last = result
+            .iter()
+            .rposition(|m| m.role == "assistant")
+            .unwrap_or(0);
+        let mut removable = None;
+        for start in 0..last {
+            if result[start].role != "assistant" {
+                continue;
+            }
+            let mut end = start + 1;
+            while end < result.len() && result[end].role == "tool" {
+                end += 1;
+            }
+            let expected = &result[start].tool_calls;
+            if end - start - 1 == expected.len()
+                && expected.iter().all(|c| {
+                    result[start + 1..end]
+                        .iter()
+                        .any(|r| r.tool_call_id.as_deref() == Some(c.id.as_str()))
+                })
+            {
+                removable = Some(start..end);
+                break;
+            }
+        }
+        let Some(range) = removable else {
+            bail!("pinned context does not fit the selected model");
+        };
+        result.drain(range);
+    }
+    Ok(result)
+}
+#[derive(Debug)]
+struct ContextOverflow;
+impl std::fmt::Display for ContextOverflow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("provider rejected context size")
+    }
+}
+impl std::error::Error for ContextOverflow {}
+
 #[derive(Debug)]
 struct ProviderFailure {
     message: String,
@@ -382,7 +456,12 @@ impl Router {
         let tools = layeragent_protocol::redact::sanitize_tools(tools)?;
         let (url, mut body) = format_request(p, m, &messages, &tools, max)?;
         if let Some(effort) = native_effort {
-            apply_native_effort(p, &mut body, effort)?;
+            if p.wire == Wire::Anthropic && m.id == "claude-sonnet-5-5" {
+                body["thinking"] = json!({"type":"adaptive"});
+                body["output_config"]["effort"] = json!(effort.as_str());
+            } else {
+                apply_native_effort(p, &mut body, effort)?;
+            }
         }
         let mut request = self.client.post(url).json(&body);
         if let Some(key) = credential {
@@ -415,6 +494,36 @@ impl Router {
             .await;
         let status = response.status();
         if !status.is_success() {
+            if matches!(status.as_u16(), 400 | 413 | 422) {
+                let mut chunks = response.bytes_stream();
+                let mut body = Vec::new();
+                while let Some(chunk) = chunks.next().await {
+                    let Ok(chunk) = chunk else {
+                        break;
+                    };
+                    if body.len() + chunk.len() > 65536 {
+                        break;
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                if let Ok(value) = serde_json::from_slice::<Value>(&body) {
+                    let code = value["error"]["code"]
+                        .as_str()
+                        .or_else(|| value["error"]["type"].as_str())
+                        .unwrap_or("");
+                    let message = value["error"]["message"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_lowercase();
+                    if matches!(code, "context_length_exceeded" | "context_window_exceeded")
+                        || message.contains("prompt is too long")
+                        || message.contains("maximum context length")
+                        || message.contains("input token count exceeds")
+                    {
+                        return Err(ContextOverflow.into());
+                    }
+                }
+            }
             return Err(ProviderFailure {
                 message: format!("provider HTTP {}", status.as_u16()),
                 transient: status.as_u16() == 429 || status.is_server_error(),
@@ -496,6 +605,17 @@ impl Router {
         accumulator.finish()
     }
 }
+/// Argument key marking a tool call whose arguments were not valid JSON. The
+/// completion stays usable (and replayable as an object); the runtime answers
+/// that call with a tool error instead of failing the turn.
+pub const INVALID_ARGUMENTS_KEY: &str = "__layeragent_invalid_json_arguments";
+
+fn tool_arguments(raw: &str) -> Value {
+    serde_json::from_str(if raw.is_empty() { "{}" } else { raw }).unwrap_or_else(
+        |_| json!({INVALID_ARGUMENTS_KEY: raw.chars().take(256).collect::<String>()}),
+    )
+}
+
 pub fn estimate_tokens(messages: &[Message], tools: &[ToolDefinition]) -> u64 {
     ((serde_json::to_vec(messages).map_or(0, |s| s.len())
         + serde_json::to_vec(tools).map_or(0, |s| s.len())) as u64)
@@ -547,7 +667,7 @@ pub fn format_request(
                 if !message.tool_calls.is_empty() {
                     value["tool_calls"] = json!(message.tool_calls.iter().map(|call| json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments.to_string()}})).collect::<Vec<_>>());
                 }
-                if message.role == "assistant" && message.provider_data["wire"] == "openai_chat" && message.provider_data["provider"] == m.provider {
+                if message.role == "assistant" && message.provider_data["wire"] == "openai_chat" && message.provider_data["provider"] == m.provider && message.provider_data["model"] == m.id {
                     value["reasoning_content"] = message.provider_data["reasoning_content"].clone();
                 }
                 value
@@ -565,6 +685,7 @@ pub fn format_request(
             for msg in &messages {
                 if msg.provider_data["wire"] == "openai_responses"
                     && msg.provider_data["provider"] == m.provider
+                    && msg.provider_data["model"] == m.id
                     && let Some(items) = msg.provider_data["items"].as_array()
                 {
                     input.extend(items.clone());
@@ -605,7 +726,8 @@ pub fn format_request(
                 } else {
                     let native = msg.role == "assistant"
                         && msg.provider_data["wire"] == "anthropic"
-                        && msg.provider_data["provider"] == m.provider;
+                        && msg.provider_data["provider"] == m.provider
+                        && msg.provider_data["model"] == m.id;
                     let mut blocks = if native {
                         msg.provider_data["items"]
                             .as_array()
@@ -662,6 +784,7 @@ pub fn format_request(
                         parts.push(
                             if c.provider_data["wire"] == "gemini"
                                 && c.provider_data["provider"] == m.provider
+                                && c.provider_data["model"] == m.id
                             {
                                 c.provider_data["part"].clone()
                             } else {
@@ -879,6 +1002,7 @@ fn apply_native_effort(
 #[derive(Default)]
 pub struct FrameDecoder {
     buffer: Vec<u8>,
+    scanned: usize,
 }
 impl FrameDecoder {
     pub fn push(&mut self, bytes: &[u8], ndjson: bool) -> Result<Vec<String>> {
@@ -888,26 +1012,23 @@ impl FrameDecoder {
             "provider frame too large"
         );
         let mut frames = vec![];
+        let mut consumed = 0;
         loop {
-            let end = if ndjson {
-                self.buffer.iter().position(|b| *b == b'\n').map(|i| (i, 1))
-            } else {
-                let lf = self
-                    .buffer
-                    .windows(2)
-                    .position(|w| w == b"\n\n")
-                    .map(|i| (i, 2));
-                let crlf = self
-                    .buffer
-                    .windows(4)
-                    .position(|w| w == b"\r\n\r\n")
-                    .map(|i| (i, 4));
-                // TCP may coalesce events using different legal line endings.
-                // Honor stream order instead of preferring one delimiter style.
-                lf.into_iter().chain(crlf).min_by_key(|(offset, _)| *offset)
-            };
+            let end = (consumed.max(self.scanned)..self.buffer.len()).find_map(|i| {
+                let suffix = &self.buffer[i..];
+                if ndjson && suffix[0] == b'\n' {
+                    Some((i, 1))
+                } else if !ndjson && suffix.starts_with(b"\n\n") {
+                    Some((i, 2))
+                } else if !ndjson && suffix.starts_with(b"\r\n\r\n") {
+                    Some((i, 4))
+                } else {
+                    None
+                }
+            });
             let Some((at, len)) = end else { break };
-            let frame = String::from_utf8(self.buffer.drain(..at + len).collect())?;
+            let frame = std::str::from_utf8(&self.buffer[consumed..at + len])?;
+            consumed = at + len;
             let data = if ndjson {
                 frame.trim().to_string()
             } else {
@@ -924,6 +1045,8 @@ impl FrameDecoder {
                 frames.push(data);
             }
         }
+        self.buffer.drain(..consumed);
+        self.scanned = self.buffer.len().saturating_sub(3);
         Ok(frames)
     }
 }
@@ -1082,9 +1205,9 @@ impl Accumulator {
                             provider_data: serde_json::Value::Null,
                             id: item["call_id"].as_str().context("missing call id")?.into(),
                             name: item["name"].as_str().context("missing name")?.into(),
-                            arguments: serde_json::from_str(
+                            arguments: tool_arguments(
                                 item["arguments"].as_str().context("missing arguments")?,
-                            )?,
+                            ),
                         });
                     }
                 }
@@ -1111,6 +1234,7 @@ impl Accumulator {
                     "message_start" => self.anthropic_input(&v["message"]["usage"]),
                     "content_block_start" => {
                         let block = &v["content_block"];
+                        ensure!(block.is_object(), "invalid provider content block");
                         self.blocks.insert(index, block.clone());
                         if block["type"] == "tool_use" {
                             self.calls.insert(
@@ -1127,8 +1251,16 @@ impl Accumulator {
                         if let Some(block) = self.blocks.get_mut(&index) {
                             for field in ["text", "thinking", "signature"] {
                                 if let Some(delta) = v["delta"][field].as_str() {
-                                    let prior = block[field].as_str().unwrap_or_default();
-                                    block[field] = json!(format!("{prior}{delta}"));
+                                    if block[field].is_null() {
+                                        block[field] = Value::String(String::new());
+                                    }
+                                    if let Value::String(prior) = &mut block[field] {
+                                        ensure!(
+                                            prior.len() + delta.len() <= 2 * 1024 * 1024,
+                                            "provider content block exceeds limit"
+                                        );
+                                        prior.push_str(delta);
+                                    }
                                 }
                             }
                         }
@@ -1233,12 +1365,7 @@ impl Accumulator {
     }
     fn finish(mut self) -> Result<Completion> {
         for (index, call) in self.calls {
-            let arguments: Value = serde_json::from_str(if call.args.is_empty() {
-                "{}"
-            } else {
-                &call.args
-            })
-            .context("invalid tool arguments")?;
+            let arguments = tool_arguments(&call.args);
             if let Some(block) = self.blocks.get_mut(&index) {
                 block["input"] = arguments.clone();
             }
@@ -1274,7 +1401,49 @@ impl Accumulator {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn malformed_anthropic_blocks_are_errors_and_empty_frames_are_linear() -> anyhow::Result<()> {
+        for block in [
+            serde_json::json!("x"),
+            serde_json::json!([]),
+            serde_json::json!(1),
+        ] {
+            let mut accumulator = super::Accumulator::default();
+            assert!(accumulator.push(&layeragent_config::Wire::Anthropic, &serde_json::json!({"type":"content_block_start","index":0,"content_block":block})).is_err());
+        }
+        let mut decoder = super::FrameDecoder::default();
+        let started = std::time::Instant::now();
+        assert!(decoder.push(&vec![b'\n'; 1024 * 1024], false)?.is_empty());
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        Ok(())
+    }
     use super::*;
+    #[test]
+    fn recompilation_preserves_pinned_context_and_complete_tool_batches() -> Result<()> {
+        let mut assistant = Message::text("assistant", "x".repeat(4000));
+        assistant.tool_calls.push(ToolCall {
+            id: "call".into(),
+            name: "read_file".into(),
+            arguments: json!({}),
+            provider_data: Value::Null,
+        });
+        let mut tool = Message::text("tool", "y".repeat(4000));
+        tool.tool_call_id = Some("call".into());
+        let messages = vec![
+            Message::text("system", "pinned requirement"),
+            Message::text("user", "canonical request"),
+            assistant,
+            tool,
+            Message::text("assistant", "latest evidence"),
+        ];
+        let reduced = compile_window(&messages, &[], 500)?;
+        assert_eq!(reduced.len(), 3);
+        assert_eq!(reduced[0].content, "pinned requirement");
+        assert_eq!(reduced[1].content, "canonical request");
+        assert_eq!(reduced[2].content, "latest evidence");
+        assert!(compile_window(&messages, &[], 1).is_err());
+        Ok(())
+    }
     #[test]
     fn native_effort_uses_wire_fields_and_respects_output_ceiling() -> Result<()> {
         use layeragent_protocol::EffortLevel;
@@ -1336,6 +1505,18 @@ mod tests {
         a.push(&Wire::OpenaiChat,&json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"read_file","arguments":"{\"path\":"}}]}}]}))?;
         a.push(&Wire::OpenaiChat,&json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a\"}"}}]},"finish_reason":"tool_calls"}]}))?;
         assert_eq!(a.finish()?.calls[0].arguments, json!({"path":"a"}));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_tool_arguments_are_marked_not_fatal() -> Result<()> {
+        let mut a = Accumulator::default();
+        a.push(&Wire::OpenaiChat,&json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"read_file","arguments":"{\"path\": nope"}}]},"finish_reason":"tool_calls"}]}))?;
+        let completion = a.finish()?;
+        assert_eq!(
+            completion.calls[0].arguments,
+            json!({INVALID_ARGUMENTS_KEY: "{\"path\": nope"})
+        );
         Ok(())
     }
     #[test]
@@ -1547,6 +1728,7 @@ mod tests {
         }
         let mut completion = a.finish()?;
         completion.provider_data["provider"] = json!("fixture");
+        completion.provider_data["model"] = json!("model");
         let mut message = Message::text("assistant", "");
         message.tool_calls = completion.calls;
         message.provider_data = completion.provider_data;

@@ -38,9 +38,10 @@ def main():
         # Empty access serializes as access = []; replace it with an array-of-table entry.
         text = text.replace('access = []\n', '')
         text += f'\n[[access]]\ntoken_env="LAYERAGENT_TEST_BOB"\ntenant="bob"\nprincipal="bob"\nworkspaces=[{json.dumps(str(allowed))}]\n'
+        text += f'\n[[access]]\ntoken_env="LAYERAGENT_TEST_READER"\ntenant="reader"\nprincipal="reader"\nread_only=true\nworkspaces=[{json.dumps(str(other))}]\n'
         text += f'\n[channels.whatsapp]\nkind="whatsapp"\ntoken_env="LAYERAGENT_TEST_UNUSED"\nsecret_env="LAYERAGENT_TEST_SIGNATURE"\nverify_token_env="LAYERAGENT_TEST_SUBSCRIPTION"\nworkspace={json.dumps(str(allowed))}\n'
         config.write_text(text)
-        environment = dict(os.environ, LAYERAGENT_TOKEN='fixture-owner-token', LAYERAGENT_TEST_BOB='fixture-bob-token', LAYERAGENT_TEST_SUBSCRIPTION='fixture-subscription')
+        environment = dict(os.environ, LAYERAGENT_TOKEN='fixture-owner-token-000000000000000000000000', LAYERAGENT_TEST_BOB='fixture-bob-token-000000000000000000000000', LAYERAGENT_TEST_READER='fixture-reader-token-000000000000000000000000', LAYERAGENT_TEST_SUBSCRIPTION='fixture-subscription', LAYERAGENT_TEST_SIGNATURE='fixture-signature-secret-000000000000')
         process = subprocess.Popen([binary, '--home', str(state), 'serve'], env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
 
         def request(path, token=None, payload=None, extra_headers=None):
@@ -96,10 +97,10 @@ def main():
                 time.sleep(.05)
             else:
                 raise AssertionError('HTTP server did not become ready')
-            owner = 'fixture-owner-token'
+            owner = 'fixture-owner-token-000000000000000000000000'
             assert request('/health', owner, extra_headers={'Origin': 'https://attacker.example'})[0] == 403
             assert request('/health', owner, extra_headers={'Origin': f'http://127.0.0.1:{port}'})[0] == 200
-            bob = 'fixture-bob-token'
+            bob = 'fixture-bob-token-000000000000000000000000'
             assert request('/v1/config', bob)[0] == 403
             assert request('/v1/config/reload', bob, {})[0] == 403
             assert request('/v1/config', owner)[0] == 200
@@ -107,6 +108,15 @@ def main():
             challenge = '/webhooks/whatsapp?hub.mode=subscribe&hub.challenge=verified-challenge&hub.verify_token='
             assert request(challenge + 'wrong')[0] == 403
             assert request(challenge + 'fixture-subscription') == (200, 'verified-challenge')
+            _, work_session = request('/v1/sessions', owner, {'workspace': str(other)})
+            work_route = f"/v1/sessions/{work_session['id']}/work-state"
+            assert request(work_route)[0] == 401
+            assert request(work_route, bob)[0] != 200
+            assert request(work_route, owner)[1]['state'] == {'revision': 0, 'items': []}
+            assert request(work_route, owner, {'revision': 0, 'items': []})[1]['revision'] == 1
+            assert request(work_route, owner, {'revision': 0, 'items': []})[0] != 200
+            assert request(work_route, owner, {'revision': 1, 'items': [{'kind': 'requirement', 'text': 'invented', 'source_sequences': [999999]}]})[0] != 200
+            assert request(work_route, owner)[1]['state']['revision'] == 1
             status, session = request('/v1/sessions', owner, {'workspace': str(other)})
             assert status == 200
             assert request('/v1/sessions', bob)[1] == []
@@ -127,6 +137,25 @@ def main():
                 'idempotency_key': 'foreign-message', 'expected_revision': 1,
                 'recipient': None, 'purpose': 'user_instruction', 'body': 'Foreign instruction',
             })[0] == 404
+            status, god_task = request('/v1/tasks', owner, {
+                'session_id': session['id'], 'objective': 'GodEye authorization fixture only',
+                'execution': 'cooperative', 'idempotency_key': 'auth-godeye',
+                'cooperative': {'godeye': True, 'scope': {'resources': ['local-fixture']}},
+            })
+            assert status == 201, god_task
+            god_path = f'/v1/tasks/{god_task["id"]}/team/godeye'
+            assert request(god_path)[0] == 401
+            assert request(god_path, bob)[0] == 404
+            assert request(god_path, owner)[1]['phase'] == 'audit'
+            decision = {'idempotency_key': 'unauthorized-attack', 'expected_revision': 1,
+                        'action': 'attack', 'plan_id': 'invented', 'plan_sha256': 'f' * 64,
+                        'reason': 'fixture authorization boundary'}
+            assert request(god_path, payload=decision)[0] == 401
+            assert request(god_path, bob, decision)[0] == 404
+            reader = 'fixture-reader-token-000000000000000000000000'
+            assert request(god_path, reader)[0] == 404
+            assert request(god_path, reader, decision)[0] == 403
+            assert request(god_path, owner, dict(decision, sender_kind='user'))[0] == 422
             status, bob_session = request('/v1/sessions', bob, {'workspace': str(allowed)})
             assert status == 200
             assert request(f'/v1/sessions/{session["id"]}/events', bob)[0] == 400

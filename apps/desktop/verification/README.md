@@ -7,8 +7,8 @@ can still verify the bridge.
 
 | Harness | What it checks | Command |
 | --- | --- | --- |
-| `check-core` | The unit tests of `daemon.rs`, `error.rs` and `state.rs` against the real dependencies | `cd apps/desktop/verification/check-core && cargo test` |
-| `check-cmds` | The types of `commands.rs`, `handlers.rs` and `tray.rs` against a stub of the Tauri API | `cd apps/desktop/verification/check-cmds && cargo check` |
+| `check-core` | The unit tests of `daemon.rs`, `error.rs` and `state.rs` against the real dependencies | `cd apps/desktop/verification/check-core && cargo test --locked` |
+| `check-cmds` | The types of `commands.rs`, `handlers.rs` and `tray.rs` against a stub of the Tauri API | `cd apps/desktop/verification/check-cmds && cargo check --locked` |
 
 Both harnesses include the desktop sources with `#[path]`; they do not copy
 them, so they always check the current sources.

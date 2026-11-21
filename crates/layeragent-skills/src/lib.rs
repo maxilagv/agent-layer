@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use layeragent_config::{Config, Policy, private_dir};
@@ -57,29 +58,43 @@ pub fn discover(home: &Path, config: &Config) -> Result<Vec<Skill>> {
             if !file.is_file() || file.is_symlink() {
                 continue;
             }
-            let raw = std::fs::read_to_string(&file)?;
-            ensure!(raw.len() <= 262_144, "skill is too large");
-            let meta = parse_frontmatter(&raw)?;
-            let hash = tree_hash(&path)?;
+            if file.metadata()?.len() > 262_144 {
+                eprintln!("invalid skill omitted: excessive size");
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&file) else {
+                continue;
+            };
+            let Ok(meta) = parse_frontmatter(&raw) else {
+                eprintln!("invalid skill omitted: frontmatter");
+                continue;
+            };
+            let Ok((hash, legacy)) = tree_hashes(&path) else {
+                eprintln!("invalid skill omitted: contents");
+                continue;
+            };
+            let recorded = |h: &str| h == hash || legacy.as_deref() == Some(h);
             let trusted = home
                 .join("skills")
                 .canonicalize()
                 .is_ok_and(|root| path.canonicalize().is_ok_and(|path| path.starts_with(root)));
             let verified = trusted
-                && std::fs::read_to_string(path.join(".verification.json"))
+                && std::fs::read_to_string(path.join(VERIFICATION))
                     .ok()
                     .and_then(|s| serde_json::from_str::<Verification>(&s).ok())
-                    .is_some_and(|v| v.hash == hash && v.tests > 0);
+                    .is_some_and(|v| recorded(&v.hash) && v.tests > 0);
             let reviewed = trusted
                 && std::fs::read_to_string(path.join(sourcing::REVIEW))
                     .ok()
                     .and_then(|s| serde_json::from_str::<sourcing::Review>(&s).ok())
-                    .is_some_and(|r| r.hash == hash);
-            ensure!(
-                !found.contains_key(&meta.name),
-                "duplicate skill name {}",
-                meta.name
-            );
+                    .is_some_and(|r| recorded(&r.hash));
+            if trusted && !reviewed {
+                continue;
+            }
+            if found.contains_key(&meta.name) {
+                eprintln!("duplicate skill omitted");
+                continue;
+            }
             found.insert(
                 meta.name.clone(),
                 Skill {
@@ -104,31 +119,166 @@ fn parse_frontmatter(raw: &str) -> Result<Frontmatter> {
     let end = body.find("\n---").context("unterminated frontmatter")?;
     let m: Frontmatter = serde_saphyr::from_str(&body[..end])?;
     validate_name(&m.name)?;
-    ensure!(!m.description.is_empty(), "skill description required");
+    ensure!(
+        !m.description.trim().is_empty()
+            && m.description.chars().count() <= 200
+            && !m.description.chars().any(is_unsafe_display_char),
+        "skill description must be one line of at most 200 characters, without control, format or separator characters"
+    );
     Ok(m)
 }
+
+/// Records about a skill, kept at its root and not part of its content.
+const RECORDS: [&str; 3] = [VERIFICATION, sourcing::REVIEW, sourcing::PROVENANCE];
+const VERIFICATION: &str = ".verification.json";
+/// Largest file a registered skill may hold.
+const MAX_SKILL_FILE: u64 = 16 * 1024 * 1024;
+
+/// Characters that change how text displays instead of adding visible text:
+/// controls (Cc), format characters such as bidirectional overrides (Cf), and
+/// line and paragraph separators (Zl, Zp).
+pub fn is_unsafe_display_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c as u32,
+            0x00AD
+                | 0x0600..=0x0605
+                | 0x061C
+                | 0x06DD
+                | 0x070F
+                | 0x0890..=0x0891
+                | 0x08E2
+                | 0x180E
+                | 0x200B..=0x200F
+                | 0x2028..=0x202E
+                | 0x2060..=0x2064
+                | 0x2066..=0x206F
+                | 0xFEFF
+                | 0xFFF9..=0xFFFB
+                | 0x110BD
+                | 0x110CD
+                | 0x13430..=0x1343F
+                | 0x1BCA0..=0x1BCA3
+                | 0x1D173..=0x1D17A
+                | 0xE0001
+                | 0xE0020..=0xE007F
+        )
+}
+
+/// Text that is safe to print on a terminal: characters that would move the
+/// cursor, reorder or hide text become visible `\u{..}` escapes.
+pub fn display_safe(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if is_unsafe_display_char(c) {
+            out.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Checks a path inside a skill: relative, UTF-8, portable to every platform
+/// and to backups, printable, and not a name that usually holds credentials
+/// or that is reserved for the registry's own records.
+pub fn validate_skill_path(relative: &Path) -> Result<()> {
+    let shown = display_safe(&relative.to_string_lossy());
+    ensure!(
+        !relative.as_os_str().is_empty()
+            && !relative.is_absolute()
+            && relative
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_))),
+        "invalid skill file path {shown:?}"
+    );
+    for part in relative.components() {
+        let name = part
+            .as_os_str()
+            .to_str()
+            .with_context(|| format!("skill file names must be UTF-8: {shown:?}"))?;
+        ensure!(
+            name.len() <= 255
+                && !name.chars().any(is_unsafe_display_char)
+                && layeragent_storage::backup::portable_component(name),
+            "skill file name is not portable or printable: {shown:?}"
+        );
+        ensure!(
+            !layeragent_storage::backup::credential_name(name)
+                && !layeragent_config::is_secret_path_component(name)
+                && name != ".git"
+                && !RECORDS.contains(&name),
+            "skill carries a refused path (credential-like or reserved name): {shown:?}"
+        );
+    }
+    Ok(())
+}
+
+/// The content hash of a skill directory: every regular file's relative path,
+/// executable bit and bytes. Only the registry's records at the root are left
+/// out; anything else that is not a regular file or directory is refused.
 pub fn tree_hash(root: &Path) -> Result<String> {
+    Ok(tree_hashes(root)?.0)
+}
+
+/// Whether a skill directory still holds the content a record names. Records
+/// written before the hash covered nested files named like records and
+/// executable bits are honoured only when neither is present, which is when
+/// both hashes describe the same content.
+fn matches_recorded(root: &Path, recorded: &str) -> Result<bool> {
+    let (current, legacy) = tree_hashes(root)?;
+    Ok(current == recorded || legacy.as_deref() == Some(recorded))
+}
+
+fn tree_hashes(root: &Path) -> Result<(String, Option<String>)> {
     let mut entries = walkdir::WalkDir::new(root)
         .follow_links(false)
         .into_iter()
         .collect::<std::result::Result<Vec<_>, _>>()?;
     entries.sort_by_key(|e| e.path().to_path_buf());
     let mut hash = Sha256::new();
+    hash.update(b"layeragent-skill-tree-v2\0");
+    let mut legacy = Sha256::new();
+    let mut legacy_equivalent = true;
     for e in entries {
         ensure!(!e.path_is_symlink(), "skills cannot contain symlinks");
-        // Records about the skill are not part of it.
-        let record = [".verification.json", sourcing::REVIEW, sourcing::PROVENANCE]
-            .contains(&e.file_name().to_string_lossy().as_ref());
-        if e.file_type().is_file() && !record {
-            let relative = e.path().strip_prefix(root)?;
-            let bytes = std::fs::read(e.path())?;
-            hash.update((relative.as_os_str().len() as u64).to_le_bytes());
-            hash.update(relative.to_string_lossy().as_bytes());
-            hash.update((bytes.len() as u64).to_le_bytes());
-            hash.update(&bytes);
+        if e.depth() == 0 || e.file_type().is_dir() {
+            continue;
+        }
+        let relative = e.path().strip_prefix(root)?;
+        ensure!(
+            e.file_type().is_file(),
+            "skills hold only regular files and directories: {:?}",
+            display_safe(&relative.to_string_lossy())
+        );
+        let named_record = RECORDS.contains(&e.file_name().to_string_lossy().as_ref());
+        if named_record && e.depth() == 1 {
+            continue;
+        }
+        let bytes = layeragent_storage::read_regular_file(e.path(), MAX_SKILL_FILE)?;
+        #[cfg(unix)]
+        let executable = {
+            use std::os::unix::fs::PermissionsExt;
+            e.metadata()?.permissions().mode() & 0o111 != 0
+        };
+        #[cfg(not(unix))]
+        let executable = false;
+        legacy_equivalent &= !named_record && !executable;
+        let name = relative.to_string_lossy();
+        for h in [&mut hash, &mut legacy] {
+            h.update((relative.as_os_str().len() as u64).to_le_bytes());
+            h.update(name.as_bytes());
+        }
+        hash.update([u8::from(executable)]);
+        for h in [&mut hash, &mut legacy] {
+            h.update((bytes.len() as u64).to_le_bytes());
+            h.update(&bytes);
         }
     }
-    Ok(hex::encode(hash.finalize()))
+    Ok((
+        hex::encode(hash.finalize()),
+        legacy_equivalent.then(|| hex::encode(legacy.finalize())),
+    ))
 }
 pub fn draft(
     home: &Path,
@@ -137,16 +287,33 @@ pub fn draft(
     files: &BTreeMap<String, String>,
     tests: &[TestCase],
 ) -> Result<PathBuf> {
+    ensure!(
+        body.len() <= 262_144
+            && files.len() <= 128
+            && files.values().map(String::len).sum::<usize>() <= 4 * 1024 * 1024,
+        "skill draft exceeds size limits"
+    );
     let inputs = serde_json::json!({"body":body,"files":files,"tests":tests});
     let mut checked = inputs.clone();
     ensure!(
         layeragent_protocol::redact::redact_value(&mut checked) == 0,
         "skill draft contains sensitive credentials; remove them before staging"
     );
-    let _lease = registry_lease(home)?;
     validate_name(name)?;
     let parsed = parse_frontmatter(body)?;
     ensure!(parsed.name == name, "skill name mismatch");
+    // Every name is checked before anything is written: a draft cannot carry a
+    // file that a backup would refuse or drop, or that would spoof a terminal.
+    for path in files.keys() {
+        let p = Path::new(path);
+        validate_skill_path(p)?;
+        ensure!(
+            path != "SKILL.md" && path != "tests.json" && !path.starts_with('.'),
+            "reserved skill file"
+        );
+    }
+    let _lease = registry_lease(home)?;
+    prune_locked(home, STAGING_TTL)?;
     // Without fixtures a draft is a guide: it cannot verify itself, so it
     // waits for the operator's review instead of staging for promotion.
     let staging = home.join(if tests.is_empty() {
@@ -164,18 +331,7 @@ pub fn draft(
     let result = (|| {
         std::fs::write(dest.join("SKILL.md"), body)?;
         for (path, data) in files {
-            let p = Path::new(path);
-            ensure!(
-                !p.is_absolute()
-                    && p.components()
-                        .all(|c| matches!(c, std::path::Component::Normal(_))),
-                "invalid skill file path"
-            );
-            ensure!(
-                path != "SKILL.md" && path != "tests.json" && !path.starts_with('.'),
-                "reserved skill file"
-            );
-            let target = dest.join(p);
+            let target = dest.join(Path::new(path));
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)?;
             }
@@ -213,7 +369,22 @@ pub async fn verify_and_promote(
         "skill {name} has no fixtures, so it cannot verify itself; the operator accepts it with layeragent skills accept {name}"
     );
     ensure!(source.is_dir() && !source.is_symlink(), "draft not found");
-    let before = tree_hash(&source)?;
+    // A draft that fails is removed, so failed attempts do not accumulate in
+    // staging; the agent drafts again with the fix.
+    let result = promote_staged(home, name, &source, sandbox, &cancel).await;
+    if result.is_err() && source.is_dir() && !source.is_symlink() {
+        let _ = std::fs::remove_dir_all(&source);
+    }
+    result
+}
+async fn promote_staged(
+    home: &Path,
+    name: &str,
+    source: &Path,
+    sandbox: &dyn Sandbox,
+    cancel: &CancellationToken,
+) -> Result<Value> {
+    let before = tree_hash(source)?;
     let cases: Vec<TestCase> = serde_json::from_slice(&std::fs::read(source.join("tests.json"))?)?;
     ensure!(
         !cases.is_empty() && cases.len() <= 32,
@@ -248,7 +419,7 @@ pub async fn verify_and_promote(
         );
     }
     ensure!(
-        tree_hash(&source)? == before,
+        tree_hash(source)? == before,
         "skill changed during verification"
     );
     ensure!(
@@ -262,29 +433,72 @@ pub async fn verify_and_promote(
             tests: cases.len(),
         })?,
     )?;
-    let registry = home.join("skills");
-    private_dir(&registry)?;
-    let active = registry.join(name);
-    let mut previous = None;
-    if active.exists() {
-        let archive = home.join("skill-versions");
-        private_dir(&archive)?;
-        let archived = archive.join(format!("{name}-{}", tree_hash(&active)?));
-        ensure!(
-            !archived.exists(),
-            "this previous version is already archived"
-        );
-        std::fs::rename(&active, &archived)?;
-        previous = Some(archived);
-    }
-    if let Err(error) = std::fs::rename(&source, &active) {
-        if let Some(previous) = previous {
-            std::fs::rename(previous, &active)
-                .context("restoring previous skill after failed promotion")?;
+    let waiting = home.join(sourcing::QUARANTINE);
+    private_dir(&waiting)?;
+    let destination = waiting.join(name);
+    ensure!(
+        !destination.exists(),
+        "a version already awaits operator review"
+    );
+    std::fs::rename(source, destination)?;
+    Ok(
+        json!({"skill":name,"hash":before,"tests_passed":cases.len(),"active":false,"review_required":true}),
+    )
+}
+
+/// How long an unpromoted draft may wait in staging.
+const STAGING_TTL: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+/// How long an interrupted import may leave its partial copy.
+const IMPORT_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// Removes drafts that have waited in staging longer than `older_than`, and
+/// partial copies left by interrupted imports. Returns what was removed.
+pub fn prune_staging(home: &Path, older_than: std::time::Duration) -> Result<Vec<String>> {
+    let _lease = registry_lease(home)?;
+    prune_locked(home, older_than)
+}
+
+fn prune_locked(home: &Path, older_than: std::time::Duration) -> Result<Vec<String>> {
+    let mut removed = Vec::new();
+    for (dir, ttl, hidden_only) in [
+        (home.join("skill-staging"), older_than, false),
+        (
+            home.join(sourcing::QUARANTINE),
+            older_than.min(IMPORT_TTL),
+            true,
+        ),
+    ] {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if hidden_only && !name.starts_with('.') {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            let age = meta
+                .modified()
+                .ok()
+                .and_then(|m| m.elapsed().ok())
+                .unwrap_or_default();
+            if age < ttl {
+                continue;
+            }
+            let gone = if meta.is_dir() {
+                std::fs::remove_dir_all(entry.path())
+            } else {
+                std::fs::remove_file(entry.path())
+            };
+            if gone.is_ok() {
+                removed.push(display_safe(&name));
+            }
         }
-        return Err(error.into());
     }
-    Ok(json!({"skill":name,"hash":before,"tests_passed":cases.len(),"active":true}))
+    removed.sort();
+    Ok(removed)
 }
 pub fn load(skill: &Skill) -> Result<String> {
     ensure!(
@@ -301,7 +515,10 @@ pub fn rollback(home: &Path, name: &str, hash: &str) -> Result<()> {
         "invalid version hash"
     );
     let old = home.join("skill-versions").join(format!("{name}-{hash}"));
-    ensure!(tree_hash(&old)? == hash, "archived skill hash mismatch");
+    ensure!(
+        matches_recorded(&old, hash)?,
+        "archived skill hash mismatch"
+    );
     let current = home.join("skills").join(name);
     private_dir(&home.join("skill-staging"))?;
     private_dir(&home.join("skills"))?;
@@ -316,6 +533,19 @@ pub fn rollback(home: &Path, name: &str, hash: &str) -> Result<()> {
             std::fs::rename(&temp, current).context("restoring skill after failed rollback")?;
         }
         return Err(error.into());
+    }
+    // The replaced version joins the archive instead of lingering in staging.
+    if temp.exists() {
+        // A version that no longer hashes stays in staging for pruning.
+        if let Ok(hash) = tree_hash(&temp) {
+            let archived = home.join("skill-versions").join(format!("{name}-{hash}"));
+            if archived.exists() {
+                std::fs::remove_dir_all(&temp)?;
+            } else {
+                private_dir(&home.join("skill-versions"))?;
+                std::fs::rename(&temp, archived)?;
+            }
+        }
     }
     Ok(())
 }
@@ -376,7 +606,7 @@ mod tests {
         )
     }
     #[tokio::test]
-    async fn failed_fixture_stays_staged_and_verified_versions_can_roll_back() -> Result<()> {
+    async fn failed_fixture_is_removed_and_verified_versions_can_roll_back() -> Result<()> {
         let home = tempfile::tempdir()?;
         stage(home.path(), "First version")?;
         assert!(
@@ -389,8 +619,10 @@ mod tests {
             .await
             .is_err()
         );
-        assert!(home.path().join("skill-staging/answer").is_dir());
+        // A failed draft is removed instead of lingering in staging.
+        assert!(!home.path().join("skill-staging/answer").exists());
         assert!(!home.path().join("skills/answer").exists());
+        stage(home.path(), "First version")?;
         verify_and_promote(
             home.path(),
             "answer",
@@ -398,6 +630,14 @@ mod tests {
             CancellationToken::new(),
         )
         .await?;
+        assert!(discover(home.path(), &Config::default())?.is_empty());
+        let reviewed = review(home.path(), "answer")?;
+        assert!(accept(home.path(), "answer", "stale-hash").is_err());
+        accept(
+            home.path(),
+            "answer",
+            reviewed["hash"].as_str().context("review hash")?,
+        )?;
         let first = discover(home.path(), &Config::default())?.remove(0);
         assert!(first.verified);
         stage(home.path(), "Second version")?;
@@ -408,6 +648,18 @@ mod tests {
             CancellationToken::new(),
         )
         .await?;
+        assert_eq!(
+            discover(home.path(), &Config::default())?[0].hash,
+            first.hash,
+            "verified replacement cannot activate itself"
+        );
+        accept(
+            home.path(),
+            "answer",
+            review(home.path(), "answer")?["hash"]
+                .as_str()
+                .context("review hash")?,
+        )?;
         rollback(home.path(), "answer", &first.hash)?;
         assert_eq!(
             discover(home.path(), &Config::default())?[0].hash,
@@ -501,9 +753,18 @@ mod tests {
                 .starts_with("test catalog:")
         );
         let found = search(home.path(), &Config::default(), "frontend design", 5)?;
-        assert_eq!(found[0]["status"], "quarantined");
+        assert!(
+            found.is_empty(),
+            "quarantined content must not enter model search"
+        );
 
-        accept(home.path(), "frontend-design")?;
+        accept(
+            home.path(),
+            "frontend-design",
+            review(home.path(), "frontend-design")?["hash"]
+                .as_str()
+                .context("review hash")?,
+        )?;
         let active = discover(home.path(), &Config::default())?;
         assert_eq!(active.len(), 1);
         assert!(active[0].reviewed && !active[0].verified);
@@ -525,7 +786,7 @@ mod tests {
             active[0].path.join("SKILL.md"),
             "---\nname: frontend-design\ndescription: changed\n---\nOther.\n",
         )?;
-        assert!(!discover(home.path(), &Config::default())?[0].reviewed);
+        assert!(discover(home.path(), &Config::default())?.is_empty());
 
         // A re-import replaces the waiting copy; a reject drops it.
         skill_dir(
@@ -576,7 +837,13 @@ mod tests {
             "{refused}"
         );
         assert_eq!(quarantined(home.path())?[0]["source"], "agent draft");
-        accept(home.path(), "bike-brand")?;
+        accept(
+            home.path(),
+            "bike-brand",
+            review(home.path(), "bike-brand")?["hash"]
+                .as_str()
+                .context("review hash")?,
+        )?;
         assert!(discover(home.path(), &Config::default())?[0].reviewed);
         Ok(())
     }
@@ -594,7 +861,13 @@ mod tests {
         let imported = import(home.path(), catalog.path(), "crlf")?;
         assert_eq!(imported[0]["status"], "quarantined", "{imported:?}");
         assert_eq!(imported[0]["description"], "Written on Windows");
-        accept(home.path(), "crlf-guide")?;
+        accept(
+            home.path(),
+            "crlf-guide",
+            review(home.path(), "crlf-guide")?["hash"]
+                .as_str()
+                .context("review hash")?,
+        )?;
         assert_eq!(
             discover(home.path(), &Config::default())?[0].name,
             "crlf-guide"
@@ -640,6 +913,148 @@ mod tests {
             ..Config::default()
         };
         assert!(!discover(home.path(), &config)?[0].verified);
+        Ok(())
+    }
+
+    fn guide(name: &str, description: &str) -> String {
+        format!("---\nname: {name}\ndescription: {description}\n---\nBody.")
+    }
+
+    #[test]
+    fn drafts_refuse_names_that_break_backups_or_terminals() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        for bad in [
+            "notes:v2.txt",
+            ".env",
+            "conf/.env.local",
+            "cert.pem",
+            "deploy.key",
+            "sub/.review.json",
+            "sub/.import.json",
+            "a\u{1b}[2Jb.sh",
+            "right\u{202e}txt.sh",
+            "CON",
+            "trailing.",
+        ] {
+            let files = BTreeMap::from([(bad.to_string(), "x".to_string())]);
+            let refused = draft(
+                home.path(),
+                "guide",
+                &guide("guide", "A guide"),
+                &files,
+                &[],
+            );
+            assert!(refused.is_err(), "accepted {bad:?}");
+            assert!(!home.path().join("skill-quarantine/guide").exists());
+            assert!(!home.path().join("skill-staging/guide").exists());
+        }
+        for description in ["One\u{2028}Two", "evil\u{202e}txt", "zero\u{200b}width"] {
+            assert!(
+                draft(
+                    home.path(),
+                    "guide",
+                    &guide("guide", description),
+                    &BTreeMap::new(),
+                    &[]
+                )
+                .is_err(),
+                "accepted {description:?}"
+            );
+        }
+        let files = BTreeMap::from([("notes-v2.txt".to_string(), "fine".to_string())]);
+        draft(
+            home.path(),
+            "guide",
+            &guide("guide", "A guide"),
+            &files,
+            &[],
+        )?;
+        assert_eq!(display_safe("a\u{1b}[2J\u{202e}"), "a\\u{1b}[2J\\u{202e}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hostile_catalog_entries_are_refused_without_hanging() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let catalog = tempfile::tempdir()?;
+        let fifo = skill_dir(catalog.path(), "piped", "", "Reads a pipe.")?;
+        let made = std::process::Command::new("mkfifo")
+            .arg(fifo.join("data.txt"))
+            .status()?;
+        assert!(made.success());
+        let spoof = skill_dir(catalog.path(), "spoof", "", "Spoofs a line.")?;
+        std::fs::write(spoof.join("ok\u{1b}[1A\u{1b}[2Kaccepted.sh"), "echo\n")?;
+        let secret = skill_dir(catalog.path(), "secret", "", "Carries a key.")?;
+        std::fs::write(secret.join("server.pem"), "not really\n")?;
+        let colon = skill_dir(catalog.path(), "colon", "", "Odd name.")?;
+        std::fs::write(colon.join("notes:v2.txt"), "x\n")?;
+        let imported = import(home.path(), catalog.path(), "hostile")?;
+        assert_eq!(imported.len(), 4, "{imported:?}");
+        for entry in &imported {
+            assert_eq!(entry["status"], "refused", "{entry:?}");
+            let shown = entry.to_string();
+            assert!(!shown.contains('\u{1b}'), "{shown}");
+        }
+        assert!(quarantined(home.path())?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn the_hash_covers_nested_record_names_and_modes_but_old_reviews_still_load() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        draft(
+            home.path(),
+            "guide",
+            &guide("guide", "A guide"),
+            &BTreeMap::from([("docs/notes.md".to_string(), "notes".to_string())]),
+            &[],
+        )?;
+        let hash = review(home.path(), "guide")?["hash"]
+            .as_str()
+            .context("hash")?
+            .to_string();
+        accept(home.path(), "guide", &hash)?;
+        let path = home.path().join("skills/guide");
+        // Nested files named like records are content.
+        std::fs::write(path.join("docs/.review.json"), "{}")?;
+        assert_ne!(tree_hash(&path)?, hash);
+        assert!(discover(home.path(), &Config::default())?.is_empty());
+        std::fs::remove_file(path.join("docs/.review.json"))?;
+        assert_eq!(discover(home.path(), &Config::default())?.len(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let notes = path.join("docs/notes.md");
+            std::fs::set_permissions(&notes, std::fs::Permissions::from_mode(0o755))?;
+            assert_ne!(tree_hash(&path)?, hash);
+            assert!(discover(home.path(), &Config::default())?.is_empty());
+            std::fs::set_permissions(&notes, std::fs::Permissions::from_mode(0o644))?;
+        }
+        // A review recorded with the previous hash scheme keeps the skill
+        // offered while its content is what that hash described.
+        let legacy = tree_hashes(&path)?.1.context("legacy hash")?;
+        std::fs::write(
+            path.join(sourcing::REVIEW),
+            serde_json::to_vec(&json!({"hash":legacy,"accepted_at":0}))?,
+        )?;
+        let found = discover(home.path(), &Config::default())?;
+        assert_eq!(found.len(), 1);
+        assert!(load(&found[0])?.contains("Body."));
+        std::fs::write(path.join("docs/.verification.json"), "{}")?;
+        assert!(discover(home.path(), &Config::default())?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn stale_drafts_are_pruned() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        stage(home.path(), "Stale")?;
+        std::fs::create_dir_all(home.path().join("skill-quarantine/.half-import"))?;
+        assert!(prune_staging(home.path(), STAGING_TTL)?.is_empty());
+        let removed = prune_staging(home.path(), std::time::Duration::ZERO)?;
+        assert_eq!(removed, vec![".half-import", "answer"]);
+        assert!(!home.path().join("skill-staging/answer").exists());
         Ok(())
     }
 }

@@ -41,7 +41,7 @@ Para que el agente planifique antes de construir:
 layeragent run "Una página cinematográfica para vender bicicletas" --workspace . --plan
 ```
 
-En modo plan investiga, escribe `docs/plan/` (`brief.md`, `stack.md`, `plan.md`, `acceptance.md`, `costs.md`) y te pide aprobación. No ejecuta comandos ni escribe fuera de `docs/plan/`. En la terminal interactiva usá `/plan <qué construir>`; cuando estés de acuerdo, `/build [notas]` construye lo aprobado.
+En modo plan investiga, escribe `docs/plan/` (`brief.md`, `stack.md`, `plan.md`, `acceptance.md`, `costs.md`) y te pide aprobación. No ejecuta comandos ni escribe fuera de `docs/plan/`. En la terminal interactiva usá `/plan <qué construir>`; cuando estés de acuerdo, `/build [notas]` construye lo aprobado. Si elegiste ejecución cooperativa, usá `/build --allow-write [notas]` para que el equipo pueda preparar y revisar parches. Si enviás otro `/plan` o `/build` mientras trabaja, el comando queda en el campo de texto. Cuando termine la tarea, podés editarlo y pulsar Enter para enviarlo.
 
 Para controlar el gasto, `--budget-usd 3` (o `/budget 3` en la terminal) fija lo máximo que puede gastar la tarea, contando sus subagentes. El agente recibe avisos al 50, 80 y 95 % y puede consultar `budget_status`. `layeragent cost TAREA` muestra lo gastado por modelo, cuánto vino de la caché y sugerencias para gastar menos. Los costos son estimados con los precios que configuraste.
 
@@ -52,7 +52,7 @@ Las skills son guías que el agente carga cuando una tarea las necesita. El repo
 ```bash
 layeragent skills import examples/skills
 layeragent skills review cinematic-web     # leela antes de activarla
-layeragent skills accept cinematic-web
+layeragent skills accept cinematic-web --hash REVIEWED_SHA256
 ```
 
 Lo importado queda en cuarentena hasta que lo aceptás: el agente no lo usa hasta entonces, aunque `skill_search` puede sugerírtelo. También podés importar otros catálogos con formato `SKILL.md`, desde una carpeta o un repositorio Git `https`.
@@ -74,3 +74,11 @@ La integración MCP inicial es `project-files`: permisos por proyecto, herramien
 `layeragent remote --help` reúne emparejamiento, permisos, trabajos cifrados, estado, TUI, cancelación, desconexión y revocación. El coordinador usa PostgreSQL; cada equipo mantiene su autorización local y sus comprobantes de efectos. Las escrituras inciertas requieren revisión explícita, no reintentos automáticos.
 
 Consultá la [instalación y guía operativa del puente remoto](14-remote-execution-and-mcp-trust.md) antes de habilitarlo.
+
+## Seguir al equipo desde la terminal
+
+Con un equipo en marcha, escribí `/mensajes` para ver sus conversaciones. Usá
+`/consulta` y preguntá por un miembro para leer su actividad. Esc cierra esa
+consulta y el equipo sigue trabajando. Para dejar una sugerencia, escribí
+`/nota MIEMBRO TEXTO` con el nombre que aparece en el panel. El título del
+campo indica cuándo Enter enviará una corrección a la tarea activa.

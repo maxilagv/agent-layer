@@ -79,12 +79,12 @@ built.
 ```bash
 # 1. build the shared frontend
 cd ../../frontend
-npm install
+npm ci
 npm run build          # produces ../../frontend/dist
 
 # 2. build the desktop bundle
 cd ../apps/desktop
-./build.sh bundle      # or: cargo tauri build
+./build.sh bundle      # installs the locked local Tauri CLI and uses Cargo --locked
 ```
 
 `./build.sh` runs the same sequence and fails with an explicit message when

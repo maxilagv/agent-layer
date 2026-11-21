@@ -16,7 +16,7 @@ LayerAgent includes an artifact-analysis capability as part of its engineering t
 ```bash
 layeragent rea inspect /path/to/artifact
 layeragent rea ledger
-layeragent rea verify
+layeragent rea verify --seal-file /secure/location/ledger-seal.json --trusted-signer PINNED_SIGNING_PUBLIC_KEY
 ```
 
 External bridges invoke installed tools such as Ghidra Headless, JADX, ILSpy, binwalk, unblob, tshark and ASAR tooling inside the execution policy. Their availability, licensing, input support and output quality are separate prerequisites. Configured MCP servers can add other analyzers.

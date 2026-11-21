@@ -356,3 +356,48 @@ async fn task_ids_are_distinct_and_usage_is_aggregated_per_principal() -> Result
     assert!((totals["cost_usd"].as_f64().unwrap() - 0.25).abs() < f64::EPSILON);
     Ok(())
 }
+
+#[tokio::test]
+async fn late_probe_never_restores_revoked_authority() -> Result<()> {
+    let (_home, store) = store().await?;
+    store
+        .set_connection_enabled("mcp-test", "mcp", "test", true, None)
+        .await?;
+    let observed = store.connection_state("mcp-test").await?.unwrap();
+    let generation = store.revoke_connection("mcp-test", "mcp", "test").await?;
+    store
+        .record_connection_probe("mcp-test", "mcp", "test", observed.0, "reachable")
+        .await?;
+    assert_eq!(
+        store.connection_state("mcp-test").await?,
+        Some((false, generation))
+    );
+    assert!(
+        !store
+            .connection_allows("mcp-test", Some(observed.1))
+            .await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn connection_revocation_is_authoritative_across_tenants() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let owner = layeragent_storage::Storage::open(home.path(), "default")?;
+    let delegated = layeragent_storage::Storage::open(home.path(), "delegated")?;
+    assert!(delegated.connection_allows("mcp-fixture", None).await?);
+    let generation = owner
+        .revoke_connection("mcp-fixture", "mcp", "fixture")
+        .await?;
+    assert!(!delegated.connection_allows("mcp-fixture", None).await?);
+    assert_eq!(
+        delegated.connection_state("mcp-fixture").await?,
+        Some((false, generation))
+    );
+    assert!(
+        !delegated
+            .connection_allows("mcp-fixture", Some(generation - 1))
+            .await?
+    );
+    Ok(())
+}

@@ -17,6 +17,7 @@ def main():
     parser.add_argument('--native', action='store_true', help='also run full Linux confinement in an administrator-authorized delegated service')
     parser.add_argument('--native-user', action='store_true', help='run unchanged native assertions through an already delegated systemd user manager')
     parser.add_argument('--remote', action='store_true', help='also run disposable PostgreSQL/mTLS bridge qualification (requires Docker and OpenSSL)')
+    parser.add_argument('--oauth-keyring', action='store_true', help='also qualify MCP OAuth against loopback fixtures and the real OS keyring')
     args = parser.parse_args()
     root = pathlib.Path(__file__).resolve().parents[1]
     cargo = shutil.which('cargo') or str(pathlib.Path.home() / '.cargo/bin/cargo')
@@ -40,7 +41,9 @@ def main():
         ('binary_build', [cargo, 'build', '-p', 'layeragent-cli', '--locked']),
         ('system_smoke', [sys.executable, 'tests/system_smoke.py']),
         ('auth_smoke', [sys.executable, 'tests/auth_smoke.py']),
+        ('mcp_smoke', [sys.executable, 'tests/mcp_smoke.py']),
         ('tui_smoke', [sys.executable, 'tests/tui_smoke.py']),
+        ('launch_smoke', [sys.executable, 'tests/launch_smoke.py']),
         ('cooperative_smoke', [sys.executable, 'tests/cooperative_smoke.py']),
         ('cooperative_tui_smoke', [sys.executable, 'tests/cooperative_tui_smoke.py']),
         ('secrets_smoke', [sys.executable, 'tests/secrets_smoke.py']),
@@ -51,6 +54,8 @@ def main():
         ('frontend', [sys.executable, 'tests/frontend_smoke.py']),
         ('live_provider_parser', [sys.executable, 'tests/live_provider.py', '--self-test']),
     ]
+    if args.oauth_keyring:
+        checks.append(('mcp_oauth_keyring', [sys.executable, 'tests/mcp_oauth_smoke.py']))
     if args.remote:
         remote = [sys.executable, 'tests/remote_smoke.py']
         if args.native or args.native_user:

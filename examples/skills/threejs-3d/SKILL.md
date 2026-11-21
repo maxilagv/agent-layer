@@ -1,6 +1,6 @@
 ---
 name: threejs-3d
-description: Model, light, animate and export 3D objects for the web with three.js (for example a bicycle built from primitives), optionally with Blender in background mode when it is installed, keeping pages fast and accessible.
+description: Model, animate and export web 3D with three.js or an installed Blender, while keeping scenes fast and accessible.
 ---
 
 # 3D for the web with three.js

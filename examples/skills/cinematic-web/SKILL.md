@@ -1,6 +1,6 @@
 ---
 name: cinematic-web
-description: Build a cinematic, story-driven web page (product launch, brand landing, storefront hero) with strong typography, scroll-driven motion and media, while staying fast, accessible and honest about assets.
+description: Build cinematic web pages with strong typography, motion and media while keeping them fast, accessible and honest about assets.
 ---
 
 # Cinematic web pages

@@ -622,17 +622,22 @@ async fn run_team(scenario: Scenario) -> Result<Outcome> {
         config.models.remove("remote");
         config.models.remove("deepseek");
     }
-    let engine = Engine::with_components(
-        home.path().into(),
-        "default".into(),
-        config,
-        Arc::new(TeamModel {
-            ids: ids.clone(),
-            log: log.clone(),
-            scenario,
-        }),
-        Arc::new(FileSandbox),
-    )?;
+    let engine = {
+        let helper =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/layeragent");
+        layeragent_tools::git::configure_helper(helper)?;
+        Engine::with_components(
+            home.path().into(),
+            "default".into(),
+            config,
+            Arc::new(TeamModel {
+                ids: ids.clone(),
+                log: log.clone(),
+                scenario,
+            }),
+            Arc::new(FileSandbox),
+        )
+    }?;
     let scope = Scope::local();
     let store = engine.store(&scope).await?;
     let mut options = CooperativeOptions {
@@ -927,17 +932,22 @@ async fn a_member_on_a_model_excluded_after_the_team_started_blocks_the_team() -
         },
     );
     let log = Arc::new(Mutex::new(Vec::new()));
-    let engine = Engine::with_components(
-        home.path().into(),
-        "default".into(),
-        config,
-        Arc::new(TeamModel {
-            ids: Arc::new(Mutex::new(BTreeMap::new())),
-            log: log.clone(),
-            scenario: Scenario::Overspend,
-        }),
-        Arc::new(FileSandbox),
-    )?;
+    let engine = {
+        let helper =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/layeragent");
+        layeragent_tools::git::configure_helper(helper)?;
+        Engine::with_components(
+            home.path().into(),
+            "default".into(),
+            config,
+            Arc::new(TeamModel {
+                ids: Arc::new(Mutex::new(BTreeMap::new())),
+                log: log.clone(),
+                scenario: Scenario::Overspend,
+            }),
+            Arc::new(FileSandbox),
+        )
+    }?;
     let scope = Scope::local();
     let store = engine.store(&scope).await?;
     // Storage records whatever the gateway accepted; this team was created

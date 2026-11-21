@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare a local, reviewable source bundle. Never invokes git or publishes anything."""
+"""Prepare a local, reviewable source bundle. Uses the Git tracked-file inventory; never publishes anything."""
 import argparse
 import gzip
 import hashlib
@@ -8,6 +8,7 @@ import json
 import pathlib
 import re
 import tarfile
+import subprocess
 import tomllib
 
 from source_fingerprint import ROOT_FILES, SOURCE_DIRS, fingerprint, source_paths
@@ -24,15 +25,19 @@ def allowed(relative):
 
 def payload(root):
     paths = []
+    result = subprocess.run(['git', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', 'ls-files', '--cached', '-z'], cwd=root, check=True, capture_output=True)
+    tracked = set(result.stdout.decode().split('\0'))
     for path in source_paths(root):
         rel = path.relative_to(root)
         if not allowed(rel):
             continue
+        if rel.as_posix() not in tracked:
+            raise ValueError(f'maintained input is not tracked; review and stage it before bundling: {rel}')
         if path.is_symlink():
             raise ValueError(f'release symlink refused: {rel}')
         if not path.is_file():
             continue
-        if any(p == '.env' or p.startswith('.env.') or p.endswith(('.pem', '.key'))
+        if any(p.startswith('.env') or p.endswith(('.pem', '.key'))
                or p.endswith('.keys.json') or p.startswith(('submission-', 'control-')) and p.endswith('.json')
                or p.startswith('receipts.sqlite') or p in {'service.env', 'credentials.json', 'secrets.json', 'authority.guard'} for p in rel.parts):
             raise ValueError(f'credential file refused: {rel}')

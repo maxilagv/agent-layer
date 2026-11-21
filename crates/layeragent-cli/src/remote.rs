@@ -604,8 +604,8 @@ pub async fn dispatch(command: RemoteCommand) -> Result<()> {
             );
             let task: Task = load(&task)?;
             ensure!(
-                (1..=86400).contains(&ttl_secs),
-                "job lifetime must be 1..86400 seconds"
+                (1..=3600).contains(&ttl_secs),
+                "job lifetime must be 1..3600 seconds"
             );
             let ops = task.operations()?;
             ensure!(
@@ -672,6 +672,24 @@ pub async fn dispatch(command: RemoteCommand) -> Result<()> {
                     if job["result"].is_null() {
                         continue;
                     }
+                    let id = job["id"].as_str().context("job ID required")?;
+                    layeragent_protocol::validate_name(id)?;
+                    let submitted: Signed<JobEnvelope> = load(
+                        &config
+                            .keys
+                            .parent()
+                            .context("key directory required")?
+                            .join(format!("submission-{id}.json")),
+                    )?;
+                    submitted.verify("job", &owner)?;
+                    let header = &submitted.payload.header;
+                    ensure!(
+                        header.id == id
+                            && header.runner == job["runner"]
+                            && header.project == job["project"]
+                            && header.epoch == config.epoch,
+                        "coordinator assignment differs from locally signed submission"
+                    );
                     let runner = runners
                         .as_array()
                         .context("invalid runner list")?
@@ -689,7 +707,10 @@ pub async fn dispatch(command: RemoteCommand) -> Result<()> {
                     ensure!(
                         result.payload.lease.job == job["id"]
                             && result.payload.lease.runner == job["runner"]
-                            && result.payload.lease.epoch == enrollment.payload.epoch,
+                            && result.payload.lease.epoch == enrollment.payload.epoch
+                            && enrollment.payload.request.runner == header.runner
+                            && enrollment.payload.request.device == header.device
+                            && enrollment.payload.policy_revision == header.policy_revision,
                         "result context mismatch"
                     );
                     ensure!(

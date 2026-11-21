@@ -24,7 +24,7 @@ single-use access code:
 
 ```
 LayerAgent web interface: http://127.0.0.1:9474
-Access code (single use): 59513AAB
+Access code (single use): 8C241DD3E7A04E7AB049B6E725185982
 ```
 
 Open the address, enter the code, and the browser receives an `HttpOnly`
@@ -38,8 +38,8 @@ Rules the surface enforces:
   present, must match it;
 - the session lives in an `HttpOnly; SameSite=Strict` cookie and never in
   browser storage;
-- every mutation carries an `X-LayerAgent-CSRF` header with the token that
-  the bootstrap response handed to the page;
+- every API read and mutation carries an `X-LayerAgent-CSRF` header with
+  the separate login proof, retained in origin-scoped sessionStorage across refresh;
 - a content security policy restricts the page to its own resources;
 - the sign-in backdrop is rendered locally with WebGL2 and falls back to the
   static CSS gradient when WebGL2 is unavailable; it loads no remote assets and
@@ -48,8 +48,9 @@ Rules the surface enforces:
   reached; a stale correction or approval keeps its conflict status;
 - signing out invalidates the interface session only. Running work continues.
 
-The frontend is served from `frontend/dist`. When it is missing, the surface
-answers with an explicit message instead of an empty page.
+The frontend is snapshotted from the runtime home’s `web` directory or an explicit
+`--assets DIRECTORY`. There is no current-directory fallback. Build and install
+the assets first; missing assets stop startup with an explicit error.
 
 ## The shared frontend
 

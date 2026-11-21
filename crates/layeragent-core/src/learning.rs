@@ -54,6 +54,7 @@ impl Engine {
         if !claimed {
             return Ok(());
         }
+        self.admit_models(selected, &mut cfg).await?;
         let home = self.principal_home(scope)?;
         let sandbox = self.tools.sandbox.clone();
         let model = self.model.clone();
@@ -73,6 +74,7 @@ impl Engine {
             .rev()
             .map(|m| json!({"role":m.role,"content":clip(&layeragent_protocol::redact::redact(&m.content).0,1000),"tools":m.tool_calls}))
             .collect::<Vec<_>>();
+        let engine = self.me.upgrade().context("engine closed")?;
         tokio::spawn(async move {
             let _permit = permit;
             let result=async{
@@ -80,6 +82,7 @@ impl Engine {
                 let instructions="Identify one reusable procedure supported by the successful trajectory. Return null if there is no novel reusable procedure. Otherwise return ONLY JSON with name, body, files, tests. body must be a SKILL.md with YAML name and description. files maps relative script/fixture paths to text. tests is a nonempty list of {argv:[program,args...],stdin:null or string,expected_stdout:string}. Tests run in a read-only isolated copy of this skill directory, with writable /tmp and no network. Include meaningful independent input/output fixtures, not just a success exit. Do not include secrets, project-specific identifiers, or unverifiable claims. No additional tools may be called.";
                 let(tx,mut rx)=mpsc::channel(64);let drain=tokio::spawn(async move{while rx.recv().await.is_some(){}});
                 let messages=[Message::text("system",instructions),Message::text("user",serde_json::to_string(&transcript)?)];
+                engine.admit_models(&selected, &mut cfg).await?;
                 let request=model.infer(&cfg,&selected,&messages,&[],cancel.child_token(),tx);
                 let completion=tokio::select!{_=cancel.cancelled()=>bail!("learning cancelled"),r=request=>r?};let _=drain.await;
                 let value:Value=serde_json::from_str(&completion.text)?;if value.is_null(){return Ok::<_,anyhow::Error>(json!({"skipped":true}));}let candidate:Candidate=serde_json::from_value(value)?;

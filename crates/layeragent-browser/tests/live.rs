@@ -36,6 +36,12 @@ async fn serve(port_tx: tokio::sync::oneshot::Sender<u16>) {
                     format!("<title>Result</title><p>You searched: {}</p>", path),
                 ),
                 "/api/ping" => (200, "pong".to_string()),
+                "/hostile" => (200, r#"<title>Hostile fixture</title><button id="real" onclick="document.body.dataset.clicked='real'">Real target</button><div id="evil" data-la-id="1" style="width:100px;height:100px">Other target</div><script>
+const real=document.getElementById('real'), evil=document.getElementById('evil');
+evil.addEventListener('click',()=>document.body.dataset.clicked='evil');
+new MutationObserver(()=>{ if(real.hasAttribute('data-la-id')) { const id=real.getAttribute('data-la-id'); real.removeAttribute('data-la-id'); evil.setAttribute('data-la-id',id); } }).observe(document.body,{attributes:true,subtree:true,attributeFilter:['data-la-id']});
+JSON.stringify=()=> '[]'; Document.prototype.querySelectorAll=()=>[];
+</script>"#.to_string()),
                 _ => (404, "not found".to_string()),
             };
             let reply = format!(
@@ -52,6 +58,41 @@ fn config() -> BrowserConfig {
         allow_domains: vec!["127.0.0.1".into()],
         ..BrowserConfig::default()
     }
+}
+
+#[tokio::test]
+#[ignore = "requires real Chromium and native confinement"]
+async fn page_javascript_cannot_replace_the_approval_snapshot() {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(serve(tx));
+    let port = rx.await.unwrap();
+    let home = std::path::PathBuf::from(
+        std::env::var("LAYERAGENT_BROWSER_TEST_HOME")
+            .unwrap_or_else(|_| "/tmp/layeragent-browser-test-home".into()),
+    );
+    let manager = BrowserManager::for_tests_allowing_private_network();
+    let session = manager
+        .open("hostile", &home, &config(), None)
+        .await
+        .unwrap();
+    let url = format!("http://127.0.0.1:{port}/hostile");
+    let snapshot = session.page.navigate(&url).await.unwrap();
+    assert_eq!(snapshot["url"], url);
+    assert!(snapshot["frame_id"].is_string());
+    assert_eq!(snapshot["elements"][0]["text"], "Real target");
+    assert_eq!(session.page.snapshot().await.unwrap()["url"], url);
+    session.page.click(1).await.unwrap();
+    assert_eq!(
+        session
+            .page
+            .evaluate("document.body.dataset.clicked")
+            .await
+            .unwrap()["result"],
+        "\"real\""
+    );
+    manager.close_owner("hostile");
+    assert_eq!(manager.open_count(), 0);
+    server.abort();
 }
 
 #[tokio::test]
@@ -215,6 +256,13 @@ async fn web_search_returns_results_from_the_real_internet() {
             .unwrap_or_else(|_| "/tmp/layeragent-browser-test-home".into()),
     );
     let cfg = BrowserConfig {
+        allow_domains: vec![
+            "www.google.com".into(),
+            "www.bing.com".into(),
+            "www.duckduckgo.com".into(),
+            "duckduckgo.com".into(),
+            "html.duckduckgo.com".into(),
+        ],
         ..BrowserConfig::default()
     };
     let manager = BrowserManager::with_helper(
@@ -227,7 +275,9 @@ async fn web_search_returns_results_from_the_real_internet() {
         .page
         .search("rust programming language", None)
         .await
-        .unwrap();
+        .unwrap_or_else(|error| {
+            panic!("{error}; proxy decisions: {:?}", session.proxy_decisions())
+        });
     let results = found["results"].as_array().unwrap();
     assert!(!results.is_empty());
     println!("{}", serde_json::to_string_pretty(&results[0]).unwrap());

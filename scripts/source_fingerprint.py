@@ -7,11 +7,11 @@ import pathlib
 
 ROOT_FILES = {'Cargo.toml', 'Cargo.lock', 'deny.toml', 'rust-toolchain.toml', '.gitignore', 'README.md',
               'LICENSE', 'AGENTS.md', 'PRODUCT.md', 'SECURITY.md', 'CONTRIBUTING.md', 'CHANGELOG.md'}
-SOURCE_DIRS = {'crates', 'tests', 'scripts', 'examples', 'deploy', '.github', 'assets'}
+SOURCE_DIRS = {'crates', 'tests', 'scripts', 'examples', 'deploy', '.github', 'assets', 'frontend', 'apps'}
 
 
 def source_paths(root):
-    ignored = {'target', '.git', '__pycache__', '.pytest_cache', 'node_modules'}
+    ignored = {'target', '.git', '__pycache__', '.pytest_cache', 'node_modules', 'dist', 'gen'}
     paths = []
     for name in ROOT_FILES:
         path = root / name
@@ -32,7 +32,7 @@ def source_paths(root):
                 if child.is_symlink():
                     raise ValueError(f'symlink in maintained input: {child.relative_to(root)}')
             for name in filenames:
-                if name in ignored:
+                if name in ignored or name.endswith(".tsbuildinfo"):
                     continue
                 path = pathlib.Path(directory) / name
                 if tree == 'docs' and path.suffix != '.md':
@@ -48,11 +48,13 @@ def fingerprint(root):
     digest = hashlib.sha256()
     paths = source_paths(root)
     for path in paths:
-        digest.update(path.relative_to(root).as_posix().encode())
-        digest.update(b'\0')
-        digest.update(path.read_bytes())
-        digest.update(b'\0')
-    return {'algorithm': 'sha256-path-nul-content-nul-v1', 'source_sha256': digest.hexdigest(),
+        name = path.relative_to(root).as_posix().encode()
+        content = path.read_bytes()
+        digest.update(len(name).to_bytes(8, 'big'))
+        digest.update(name)
+        digest.update(len(content).to_bytes(8, 'big'))
+        digest.update(content)
+    return {'algorithm': 'sha256-length-path-length-content-v2', 'source_sha256': digest.hexdigest(),
             'input_count': len(paths)}
 
 

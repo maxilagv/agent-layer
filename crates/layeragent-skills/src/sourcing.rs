@@ -65,38 +65,30 @@ fn copy_checked(from: &Path, to: &Path) -> Result<(Vec<String>, Vec<String>)> {
             continue;
         }
         ensure!(!entry.path_is_symlink(), "skills cannot contain symlinks");
-        for part in relative.components() {
-            let name = part.as_os_str().to_string_lossy();
-            ensure!(
-                !layeragent_config::is_secret_path_component(&name)
-                    && name != ".git"
-                    && name != PROVENANCE
-                    && name != REVIEW
-                    && name != ".verification.json",
-                "skill carries a refused path: {}",
-                relative.display()
-            );
-        }
+        validate_skill_path(relative)?;
+        let shown = display_safe(&relative.to_string_lossy());
         let target = to.join(relative);
         if entry.file_type().is_dir() {
             std::fs::create_dir_all(&target)?;
             continue;
         }
-        let size = entry.metadata()?.len();
+        // FIFOs, sockets and devices would block or leak on read.
         ensure!(
-            size <= MAX_FILE_BYTES,
-            "skill file too large: {}",
-            relative.display()
+            entry.file_type().is_file(),
+            "skill carries a non-regular file: {shown:?}"
         );
+        let size = entry.metadata()?.len();
+        ensure!(size <= MAX_FILE_BYTES, "skill file too large: {shown:?}");
         total += size;
         ensure!(total <= MAX_TOTAL_BYTES, "skill too large");
-        let bytes = std::fs::read(entry.path())?;
+        let bytes = layeragent_storage::read_regular_file(entry.path(), MAX_FILE_BYTES)?;
+        total += (bytes.len() as u64).saturating_sub(size);
+        ensure!(total <= MAX_TOTAL_BYTES, "skill too large");
         if let Ok(text) = std::str::from_utf8(&bytes) {
             let mut checked = json!(text);
             ensure!(
                 layeragent_protocol::redact::redact_value(&mut checked) == 0,
-                "skill file contains credentials: {}",
-                relative.display()
+                "skill file contains credentials: {shown:?}"
             );
         }
         if let Some(parent) = target.parent() {
@@ -121,8 +113,11 @@ fn copy_checked(from: &Path, to: &Path) -> Result<(Vec<String>, Vec<String>)> {
 
 /// Puts a skill directory in quarantine under its frontmatter name.
 pub(crate) fn quarantine(home: &Path, from: &Path, source: &str) -> Result<Value> {
-    let raw = std::fs::read_to_string(from.join("SKILL.md"))?;
-    ensure!(raw.len() <= 262_144, "skill is too large");
+    let raw = String::from_utf8(layeragent_storage::read_regular_file(
+        &from.join("SKILL.md"),
+        262_144,
+    )?)
+    .context("SKILL.md must be UTF-8")?;
     let meta = parse_frontmatter(&raw)?;
     let root = home.join(QUARANTINE);
     private_dir(&root)?;
@@ -173,9 +168,10 @@ pub fn import(home: &Path, source: &Path, label: &str) -> Result<Vec<Value>> {
     Ok(dirs
         .iter()
         .map(|dir| {
-            let label = format!("{label}:{}", dir.strip_prefix(source).unwrap_or(dir).display());
+            let relative = display_safe(&dir.strip_prefix(source).unwrap_or(dir).to_string_lossy());
+            let label = format!("{}:{relative}", display_safe(label));
             quarantine(home, dir, &label).unwrap_or_else(|error| {
-                json!({"path":dir.strip_prefix(source).unwrap_or(dir),"status":"refused","reason":error.to_string()})
+                json!({"path":relative,"status":"refused","reason":display_safe(&format!("{error:#}"))})
             })
         })
         .collect())
@@ -209,14 +205,22 @@ pub fn quarantined(home: &Path) -> Result<Vec<Value>> {
         found.push(json!({
             "name": meta.name,
             "description": meta.description,
-            "source": provenance.as_ref().map(|p| p.source.clone()),
-            "files": provenance.as_ref().map(|p| p.files.clone()).unwrap_or_default(),
-            "scripts": provenance.as_ref().map(|p| p.scripts.clone()).unwrap_or_default(),
+            "source": provenance.as_ref().map(|p| display_safe(&p.source)),
+            "files": shown(provenance.as_ref().map(|p| &p.files)),
+            "scripts": shown(provenance.as_ref().map(|p| &p.scripts)),
             "hash": tree_hash(&path)?,
         }));
     }
     found.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     Ok(found)
+}
+
+/// Recorded file names, made safe to print. Provenance is a file on disk, so
+/// names are neutralized when shown even though imports refuse unsafe ones.
+fn shown(names: Option<&Vec<String>>) -> Vec<String> {
+    names
+        .map(|names| names.iter().map(|n| display_safe(n)).collect())
+        .unwrap_or_default()
 }
 
 fn waiting(home: &Path, name: &str) -> Result<PathBuf> {
@@ -237,29 +241,39 @@ pub fn review(home: &Path, name: &str) -> Result<Value> {
     let provenance: Option<Provenance> = std::fs::read(path.join(PROVENANCE))
         .ok()
         .and_then(|raw| serde_json::from_slice(&raw).ok());
-    let links: Vec<&str> = body
+    let links: Vec<String> = body
         .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>' | '"' | '\''))
         .filter(|word| word.starts_with("http://") || word.starts_with("https://"))
+        .map(display_safe)
         .collect();
     Ok(json!({
         "name": meta.name,
         "description": meta.description,
-        "source": provenance.as_ref().map(|p| p.source.clone()),
-        "files": provenance.as_ref().map(|p| p.files.clone()).unwrap_or_default(),
-        "scripts": provenance.as_ref().map(|p| p.scripts.clone()).unwrap_or_default(),
+        "source": provenance.as_ref().map(|p| display_safe(&p.source)),
+        "files": shown(provenance.as_ref().map(|p| &p.files)),
+        "scripts": shown(provenance.as_ref().map(|p| &p.scripts)),
         "links": links,
         "hash": tree_hash(&path)?,
         "skill_md": body,
+        "contents": walkdir::WalkDir::new(&path).follow_links(false).into_iter().filter_map(Result::ok).filter(|e|e.file_type().is_file()).map(|e| {
+            let content = layeragent_storage::read_regular_file(e.path(), 4 * 1024 * 1024)
+                .context("review file exceeds limit or is not a regular file")?;
+            Ok(json!({"path":display_safe(&e.path().strip_prefix(&path)?.to_string_lossy()),"text":String::from_utf8_lossy(&content)}))
+        }).collect::<Result<Vec<Value>>>()?,
     }))
 }
 
 /// Moves a quarantined skill into the active registry, archiving an active
 /// version with the same name, and records the acceptance.
-pub fn accept(home: &Path, name: &str) -> Result<Value> {
+pub fn accept(home: &Path, name: &str, expected_hash: &str) -> Result<Value> {
     let _lease = registry_lease(home)?;
     let source = waiting(home, name)?;
     let _ = std::fs::remove_file(source.join(PROVENANCE));
     let hash = tree_hash(&source)?;
+    ensure!(
+        hash == expected_hash,
+        "skill changed since review; review every file again"
+    );
     std::fs::write(
         source.join(REVIEW),
         serde_json::to_vec(&Review {
@@ -333,20 +347,6 @@ pub fn search(home: &Path, config: &Config, query: &str, limit: usize) -> Result
             "unverified"
         };
         scored.push((score, json!({"name":skill.name,"description":skill.description,"status":status,"score":score,"snippet":snippet})));
-    }
-    for candidate in quarantined(home)? {
-        let name = candidate["name"].as_str().unwrap_or("").to_lowercase();
-        let description = candidate["description"]
-            .as_str()
-            .unwrap_or("")
-            .to_lowercase();
-        let score: usize = terms
-            .iter()
-            .map(|t| count(&name, t) * 5 + count(&description, t) * 3)
-            .sum();
-        if score > 0 {
-            scored.push((score, json!({"name":candidate["name"],"description":candidate["description"],"status":"quarantined","score":score,"note":"waiting for the operator: layeragent skills review then accept"})));
-        }
     }
     scored.sort_by(|a, b| {
         b.0.cmp(&a.0)

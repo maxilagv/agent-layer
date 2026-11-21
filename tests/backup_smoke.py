@@ -42,26 +42,30 @@ def main():
 
             key = base / 'key.ageidentity'
             recipient = cli('keygen', '--identity', key).stdout.strip()
+            signer = base / 'signing.key'
+            trusted = cli('signing-keygen', '--output', signer).stdout.strip()
             archive = base / 'snapshot.age'
-            cli('create', '--output', archive, '--recipient', recipient)
-        manifest = json.loads(cli('verify', '--archive', archive, '--identity', key).stdout)
+            cli('create', '--output', archive, '--recipient', recipient, '--signing-key', signer)
+        manifest = json.loads(cli('verify', '--archive', archive, '--identity', key, '--trusted-signer', trusted).stdout)
         assert {f['path'] for f in manifest['files']} == {'config.toml', 'data/default/tenants/default/state.db'}
         restored = base / 'restored'
-        cli('restore', '--archive', archive, '--identity', key, '--destination', restored)
+        cli('restore', '--archive', archive, '--identity', key, '--trusted-signer', trusted, '--destination', restored)
         with sqlite3.connect(restored / 'data/default/tenants/default/state.db') as db:
             assert db.execute('SELECT value FROM fixture').fetchone()[0] == 'survives restore'
             assert db.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
         assert not (restored / 'service.env').exists()
-        cli('restore', '--archive', archive, '--identity', key, '--destination', restored, success=False)
-        cli('create', '--output', archive, '--recipient', recipient, success=False)
+        cli('restore', '--archive', archive, '--identity', key, '--trusted-signer', trusted, '--destination', restored, success=False)
+        cli('create', '--output', archive, '--recipient', recipient, '--signing-key', signer, success=False)
         tampered = bytearray(archive.read_bytes())
         tampered[-1] ^= 1
         archive.write_bytes(tampered)
         failed = base / 'failed'
-        cli('restore', '--archive', archive, '--identity', key, '--destination', failed, success=False)
+        cli('restore', '--archive', archive, '--identity', key, '--trusted-signer', trusted, '--destination', failed, success=False)
         assert not failed.exists()
         if os.name == 'posix':
             assert restored.stat().st_mode & 0o777 == 0o700
+            for parent in [restored / 'data', restored / 'data/default', restored / 'data/default/tenants', restored / 'data/default/tenants/default']:
+                assert parent.stat().st_mode & 0o777 == 0o700
         print(json.dumps({'encrypted_backup_restore': 'passed', 'tamper_fails_without_publishing_home': True}))
 
 

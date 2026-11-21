@@ -33,7 +33,14 @@ class Model(http.server.BaseHTTPRequestHandler):
         if any('slow task across restart' in str(message.get('content', '')) for message in request['messages']):
             time.sleep(3)
         assert request['stream'] is True
-        assert request['tools']
+        # Checkpoint inference intentionally has no tools. Return the normal
+        # fixture text so the client exercises its mechanical-summary fallback.
+        checkpoint = any(m.get('role') == 'system' and 'Summarize engineering work as JSON'
+                         in str(m.get('content', '')) for m in request['messages'])
+        if checkpoint:
+            assert not request.get('tools')
+        else:
+            assert request['tools']
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.end_headers()
@@ -133,6 +140,9 @@ def main():
                 raw = response.read()
                 connection.close()
                 return response.status, (json.loads(raw) if raw else None)
+
+            status, missing = api('POST', '/v1/jobs/missing-job/cancel', {})
+            assert status == 200 and missing['cancelled'] is False, (status, missing)
 
             def wait_terminal(task_id, expected=None):
                 for _ in range(240):

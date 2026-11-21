@@ -77,6 +77,7 @@ pub enum Key {
 pub enum Action {
     None,
     Send(String),
+    BuildCooperative(String),
     Correct(String),
     Cancel,
     Approve {
@@ -86,9 +87,12 @@ pub enum Action {
         arguments_hash: String,
     },
     NewSession,
+    WorkState,
     Context,
     Compact,
     Effort(Option<String>),
+    Models,
+    SelectModel(String),
     Team(String),
     /// A prompt to run in planning mode: the plan is written under
     /// docs/plan/ and nothing is built.
@@ -128,6 +132,7 @@ pub enum Entry {
 
 #[derive(Clone, Debug)]
 pub struct Approval {
+    pub displayed_at: std::time::Instant,
     pub id: String,
     pub tool: String,
     pub detail: Vec<String>,
@@ -152,6 +157,7 @@ pub enum Screen {
 
 pub struct App {
     pub info: Info,
+    pub model_picker: Option<ModelPicker>,
     pub(crate) screen: Screen,
     pub(crate) clock: f32,
     pub(crate) input: Vec<char>,
@@ -163,6 +169,7 @@ pub struct App {
     pub(crate) busy: bool,
     pub(crate) busy_since: f32,
     pub(crate) approval: Option<Approval>,
+    approval_queue: std::collections::VecDeque<Approval>,
     /// Lines scrolled up from the bottom; 0 follows new output.
     pub(crate) scroll: usize,
     pub(crate) card: usize,
@@ -182,10 +189,67 @@ pub struct App {
     pub(crate) tip_epoch: f32,
 }
 
+/// Answer operator status queries from the locally observed team feed.
+fn consult_answer(snapshot: Option<&Value>, question: &str) -> String {
+    let Some(snapshot) = snapshot else {
+        return "Esperando la primera actualización del equipo.".into();
+    };
+    let members = snapshot["team"]["members"].as_array().into_iter().flatten();
+    let query = question.trim().trim_matches(['¿', '?']).to_lowercase();
+    let selected: Vec<_> = members
+        .clone()
+        .filter(|member| {
+            [member["id"].as_str(), member["name"].as_str()]
+                .into_iter()
+                .flatten()
+                .any(|name| {
+                    !name.is_empty()
+                        && query
+                            .split_whitespace()
+                            .any(|word| word == name.to_lowercase())
+                })
+        })
+        .collect();
+    let mut answer = Vec::new();
+    let members = if selected.is_empty() {
+        members.collect()
+    } else {
+        selected
+    };
+    for member in members {
+        let name = member["name"].as_str().unwrap_or("?");
+        let state = member["operator_hold"]
+            .as_str()
+            .or(member["state"].as_str())
+            .unwrap_or("?");
+        answer.push(format!("{name} · {state}"));
+        if let Some(reason) = member["reason"].as_str() {
+            answer.push(reason.into());
+        }
+        for item in snapshot["work"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| !item["assignee"].is_null() && item["assignee"] == member["id"])
+        {
+            answer.push(format!(
+                "{} ({})",
+                item["title"].as_str().unwrap_or("?"),
+                item["state"].as_str().unwrap_or("?")
+            ));
+        }
+    }
+    if answer.is_empty() {
+        return "Todavía no hay actividad de miembros registrada.".into();
+    }
+    answer.join("\n")
+}
+
 impl App {
     pub fn new(info: Info) -> Self {
         Self {
             info,
+            model_picker: None,
             screen: Screen::Home,
             clock: 0.0,
             input: Vec::new(),
@@ -197,6 +261,7 @@ impl App {
             busy: false,
             busy_since: 0.0,
             approval: None,
+            approval_queue: Default::default(),
             scroll: 0,
             card: 0,
             help: false,
@@ -315,6 +380,9 @@ impl App {
             }
             _ => {}
         }
+        if text == "/state" {
+            return Action::WorkState;
+        }
         if text == "/context" {
             return Action::Context;
         }
@@ -328,6 +396,9 @@ impl App {
                 self.note("Uso: /plan <qué querés construir>");
                 return Action::None;
             }
+            if !self.begin_construction(&text, false) {
+                return Action::None;
+            }
             return Action::Plan(objective.into());
         }
         if text == "/plan" {
@@ -335,12 +406,32 @@ impl App {
             return Action::None;
         }
         if text == "/build" || text.starts_with("/build ") {
-            let notes = text.strip_prefix("/build").unwrap_or("").trim();
+            let cooperative = self.execution == "cooperative";
+            let notes = text.trim_start_matches("/build").trim();
+            let notes = if cooperative && !self.busy {
+                let (flag, rest) = notes.split_once(char::is_whitespace).unwrap_or((notes, ""));
+                if flag != "--allow-write" {
+                    self.restore_draft(&format!("/build --allow-write {notes}"));
+                    self.note("El equipo construye en copias de trabajo y revisa cada parche. Para permitir la escritura, confirmá el comando con Enter.");
+                    self.screen = Screen::Chat;
+                    return Action::None;
+                }
+                rest.trim()
+            } else {
+                notes
+            };
+            if !self.begin_construction(&text, cooperative) {
+                return Action::None;
+            }
             let mut prompt = "The operator approved the plan in docs/plan/. Build it as planned, follow its acceptance criteria and checks, and report what was built, how it was checked and anything that changed from the plan.".to_string();
             if !notes.is_empty() {
                 prompt.push_str(&format!(" The operator adds: {notes}"));
             }
-            return Action::Send(prompt);
+            return if cooperative {
+                Action::BuildCooperative(prompt)
+            } else {
+                Action::Send(prompt)
+            };
         }
         if text == "/budget" {
             self.note(&match self.budget_usd {
@@ -386,7 +477,8 @@ impl App {
         if let Some(command) = text.strip_prefix("/team ") {
             if matches!(
                 command,
-                "members"
+                "consult"
+                    | "members"
                     | "messages"
                     | "work"
                     | "findings"
@@ -407,6 +499,12 @@ impl App {
                 return Action::None;
             }
             return Action::Team(command.into());
+        }
+        if text == "/model" || text == "/modelo" {
+            return Action::Models;
+        }
+        if let Some(alias) = text.strip_prefix("/model ") {
+            return Action::SelectModel(alias.trim().into());
         }
         if text == "/effort" {
             return Action::Effort(None);
@@ -429,23 +527,43 @@ impl App {
             self.note("Comando desconocido. Usa /help para consultar los comandos disponibles.");
             return Action::None;
         }
+        if self.team_visible && self.team_resource == "consult" {
+            let answer = consult_answer(self.team.as_ref(), &text);
+            self.entries.push(Entry::User(text));
+            self.team_note(&crate::view::safe_text(&answer));
+            return Action::None;
+        }
         if self.busy {
             self.sent.push(text.clone());
             return Action::Correct(text);
         }
+        self.begin_turn(&text, self.execution == "cooperative");
+        Action::Send(text)
+    }
+
+    fn begin_construction(&mut self, command: &str, cooperative: bool) -> bool {
+        if self.busy {
+            self.restore_draft(command);
+            self.note("La tarea sigue en curso. El comando quedó en el campo de texto para enviarlo cuando termine.");
+            return false;
+        }
+        self.begin_turn(command, cooperative);
+        true
+    }
+
+    fn begin_turn(&mut self, input: &str, cooperative: bool) {
         self.help = false;
         self.team = None;
         self.team_notice = None;
-        self.team_visible = self.execution == "cooperative";
+        self.team_visible = cooperative;
         self.team_event_seq = 0;
-        self.sent.push(text.clone());
+        self.sent.push(input.to_string());
         self.screen = Screen::Chat;
-        self.entries.push(Entry::User(text.clone()));
+        self.entries.push(Entry::User(input.to_string()));
         self.streaming.clear();
         self.busy = true;
         self.busy_since = self.clock;
         self.scroll = 0;
-        Action::Send(text)
     }
 
     /// Clears the conversation after a new session has been opened.
@@ -456,6 +574,7 @@ impl App {
         self.scroll = 0;
         self.busy = false;
         self.approval = None;
+        self.approval_queue.clear();
         self.team = None;
         self.team_visible = false;
         self.team_event_seq = 0;
@@ -513,17 +632,53 @@ impl App {
         if self.leaving() {
             return Action::None;
         }
+        if self.approval.is_none()
+            && let Some(picker) = &mut self.model_picker
+        {
+            match key {
+                Key::Esc | Key::Ctrl('c') => self.model_picker = None,
+                Key::Char(c) if !c.is_control() => {
+                    picker.query.push(c);
+                    picker.selected = 0;
+                }
+                Key::Backspace => {
+                    picker.query.pop();
+                    picker.selected = 0;
+                }
+                Key::Down => {
+                    picker.selected =
+                        (picker.selected + 1).min(picker.filtered().len().saturating_sub(1));
+                }
+                Key::Up => picker.selected = picker.selected.saturating_sub(1),
+                Key::Enter => {
+                    let alias = picker
+                        .filtered()
+                        .get(picker.selected)
+                        .map(|row| row.0.clone());
+                    if let Some(alias) = alias {
+                        self.model_picker = None;
+                        return Action::SelectModel(alias);
+                    }
+                }
+                _ => {}
+            }
+            return Action::None;
+        }
         if let Some(approval) = &mut self.approval {
             let id = approval.id.clone();
             let expected_revision = approval.expected_revision;
             let arguments_hash = approval.arguments_hash.clone();
             return match key {
-                Key::Char('y' | 'Y' | 's' | 'S') | Key::Enter
-                    if approval.review_available
+                Key::Char('y' | 'Y' | 's' | 'S')
+                    if approval.displayed_at.elapsed() >= std::time::Duration::from_millis(750)
+                        && approval.review_available
                         && approval.review_error.is_none()
                         && approval.reviewed_through >= approval.total_rows =>
                 {
-                    self.approval = None;
+                    self.approval = self.approval_queue.pop_front().map(|mut a| {
+                        a.displayed_at = std::time::Instant::now();
+                        a
+                    });
                     Action::Approve {
                         id,
                         allow: true,
@@ -562,7 +717,10 @@ impl App {
                     Action::None
                 }
                 Key::Char('n' | 'N') | Key::Esc => {
-                    self.approval = None;
+                    self.approval = self.approval_queue.pop_front().map(|mut a| {
+                        a.displayed_at = std::time::Instant::now();
+                        a
+                    });
                     Action::Approve {
                         id,
                         allow: false,
@@ -571,7 +729,10 @@ impl App {
                     }
                 }
                 Key::Ctrl('c') => {
-                    self.approval = None;
+                    self.approval = self.approval_queue.pop_front().map(|mut a| {
+                        a.displayed_at = std::time::Instant::now();
+                        a
+                    });
                     Action::Cancel
                 }
                 _ => Action::None,
@@ -589,6 +750,10 @@ impl App {
             Key::Esc => {
                 if self.help {
                     self.help = false;
+                    Action::None
+                } else if self.team_visible && self.team_resource == "consult" {
+                    self.team_visible = false;
+                    self.reset_input();
                     Action::None
                 } else if self.busy {
                     self.note("Cancelando…");
@@ -727,6 +892,15 @@ impl App {
 
     /// Pasted text arrives as one chunk; newlines become spaces so it stays a single line.
     pub fn on_paste(&mut self, text: &str) {
+        if self.approval.is_none()
+            && let Some(picker) = &mut self.model_picker
+        {
+            picker
+                .query
+                .extend(text.chars().filter(|c| !c.is_control()).take(256));
+            picker.selected = 0;
+            return;
+        }
         for c in text
             .chars()
             .map(|c| {
@@ -766,6 +940,7 @@ impl App {
     fn finish(&mut self) {
         self.busy = false;
         self.approval = None;
+        self.approval_queue.clear();
     }
 
     /// Applies one event from the runtime's stream.
@@ -790,6 +965,7 @@ impl App {
             if changed_task {
                 self.team_event_seq = value["team"]["last_event_seq"].as_i64().unwrap_or(0);
                 self.approval = None;
+                self.approval_queue.clear();
             }
             self.busy = matches!(value["team"]["state"].as_str(), Some("active" | "closing"))
                 || value["team"]["pause_pending"] == true;
@@ -920,7 +1096,8 @@ impl App {
                 let call = &data["call"];
                 let tool = call["name"].as_str().unwrap_or("acción").to_string();
                 let review = approval_review(data);
-                self.approval = Some(Approval {
+                let pending = Approval {
+                    displayed_at: std::time::Instant::now(),
                     id: data["approval_id"].as_str().unwrap_or("").to_string(),
                     detail: review
                         .as_ref()
@@ -940,15 +1117,24 @@ impl App {
                         .to_string(),
                     tool,
                     agent: data["agent_name"].as_str().map(str::to_string),
-                });
+                };
+                if self.approval.is_some() {
+                    self.approval_queue.push_back(pending);
+                } else {
+                    self.approval = Some(pending);
+                }
             }
             "approval_resolved" => {
+                self.approval_queue.retain(|a| data["approval_id"] != a.id);
                 if self
                     .approval
                     .as_ref()
                     .is_some_and(|approval| data["approval_id"] == approval.id)
                 {
-                    self.approval = None;
+                    self.approval = self.approval_queue.pop_front().map(|mut a| {
+                        a.displayed_at = std::time::Instant::now();
+                        a
+                    });
                 }
             }
             "workspace_diff" => {
@@ -1110,6 +1296,7 @@ mod tests {
             Action::Effort(Some("high".into()))
         );
         assert_eq!(app.submit("/context".into()), Action::Context);
+        assert_eq!(app.submit("/state".into()), Action::WorkState);
         assert_eq!(app.submit("/compact".into()), Action::Compact);
         assert_eq!(app.submit("/effort invalid".into()), Action::None);
         assert_eq!(app.submit("/bridge on".into()), Action::None);
@@ -1185,6 +1372,27 @@ mod tests {
             assert!(rendered.contains(expected));
         }
     }
+    #[test]
+    fn queued_approvals_do_not_replace_the_item_being_reviewed() {
+        let mut a = app();
+        for id in ["first", "second"] {
+            a.on_event(&json!({"kind":"approval_required","data":{"approval_id":id,"call":{"name":"shell","arguments":{"command":"fixture"}}}}));
+        }
+        assert_eq!(a.approval.as_ref().map(|v| v.id.as_str()), Some("first"));
+        assert!(!matches!(
+            a.on_key(Key::Char('y')),
+            Action::Approve { allow: true, .. }
+        ));
+        assert!(
+            matches!(a.on_key(Key::Char('n')), Action::Approve { id, allow:false, .. } if id == "first")
+        );
+        assert_eq!(a.approval.as_ref().map(|v| v.id.as_str()), Some("second"));
+        assert!(!matches!(
+            a.on_key(Key::Enter),
+            Action::Approve { allow: true, .. }
+        ));
+    }
+
     #[test]
     fn events_build_a_conversation_with_tools_and_approvals() {
         let mut a = app();
@@ -1309,6 +1517,56 @@ mod tests {
         assert_eq!(a.input_text(), "línea uno línea dos  fin");
     }
     #[test]
+    fn consultation_questions_stay_local_and_select_the_named_member() {
+        let mut a = app();
+        a.on_event(
+            &json!({"kind":"team_snapshot","data":{"team":{"state":"active","members":[
+            {"id":"a","name":"ana","state":"working","reason":"Review source"},
+            {"id":"b","name":"bob","state":"waiting"}
+        ]},"work":[{"assignee":"a","title":"Check policy","state":"active"}]}}),
+        );
+        assert_eq!(a.submit("/consulta".into()), Action::None);
+        assert_eq!(a.submit("¿Qué hace Ana?".into()), Action::None);
+        let reply = a.team_notice.as_deref().expect("local consultation reply");
+        assert!(reply.contains("Review source") && reply.contains("Check policy"));
+        assert!(!reply.contains("bob"));
+        assert_eq!(a.on_key(Key::Esc), Action::None);
+        assert!(!a.team_visible);
+        assert!(a.busy);
+    }
+
+    #[test]
+    fn planning_and_building_keep_the_active_task_attached() {
+        let mut a = app();
+        a.execution = "cooperative".into();
+        assert_eq!(
+            a.submit("/plan una tienda".into()),
+            Action::Plan("una tienda".into())
+        );
+        assert!(a.busy && !a.team_visible);
+        for command in ["/build con fotos", "/plan otro proyecto"] {
+            assert_eq!(a.submit(command.into()), Action::None);
+            assert_eq!(a.input_text(), command);
+            assert!(a.busy);
+        }
+        a.on_event(&json!({"text":"Plan listo"}));
+        assert!(!a.busy);
+        assert_eq!(a.submit("/build con fotos".into()), Action::None);
+        assert!(!a.busy);
+        assert_eq!(a.input_text(), "/build --allow-write con fotos");
+        let Action::BuildCooperative(prompt) = a.on_key(Key::Enter) else {
+            panic!("build should start after planning completes");
+        };
+        assert!(prompt.contains("approved the plan in docs/plan/"));
+        assert!(prompt.ends_with("The operator adds: con fotos"));
+        assert!(a.busy && a.team_visible);
+        assert_eq!(
+            a.sent.last().map(String::as_str),
+            Some("/build --allow-write con fotos")
+        );
+    }
+
+    #[test]
     fn team_controls_work_while_busy_and_never_become_prompts() {
         let mut a = app();
         a.begin_team("investigate");
@@ -1322,27 +1580,6 @@ mod tests {
         type_str(&mut a, "/execution individual");
         assert_eq!(a.on_key(Key::Enter), Action::None);
         assert_eq!(a.execution, "individual");
-        type_str(&mut a, "/plan una tienda de bicicletas");
-        assert_eq!(
-            a.on_key(Key::Enter),
-            Action::Plan("una tienda de bicicletas".into())
-        );
-        type_str(&mut a, "/plan");
-        assert_eq!(a.on_key(Key::Enter), Action::None);
-        type_str(&mut a, "/build con fotos reales");
-        match a.on_key(Key::Enter) {
-            Action::Send(prompt) => {
-                assert!(
-                    prompt.contains("approved the plan in docs/plan/"),
-                    "{prompt}"
-                );
-                assert!(
-                    prompt.ends_with("The operator adds: con fotos reales"),
-                    "{prompt}"
-                );
-            }
-            other => panic!("{other:?}"),
-        }
         type_str(&mut a, "/budget 2.5");
         assert_eq!(a.on_key(Key::Enter), Action::None);
         assert_eq!(a.budget_usd, Some(2.5));
@@ -1422,5 +1659,48 @@ mod tests {
         assert!(a.team_notice.is_none());
         assert!(a.team_visible);
         assert_eq!(a.team_event_seq, 0);
+    }
+}
+
+/// Configured models, searched by alias, provider and model identifier.
+#[derive(Default)]
+pub struct ModelPicker {
+    pub notice: Option<String>,
+    pub rows: Vec<(String, String)>,
+    pub query: String,
+    pub selected: usize,
+}
+impl ModelPicker {
+    pub fn filtered(&self) -> Vec<&(String, String)> {
+        let query = self.query.to_lowercase();
+        self.rows
+            .iter()
+            .filter(|(alias, label)| format!("{alias} {label}").to_lowercase().contains(&query))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod model_picker_tests {
+    use super::*;
+    #[test]
+    fn search_select_and_cancel_preserve_the_conversation_draft() {
+        let mut app = App::new(Info::default());
+        app.on_paste("draft");
+        app.model_picker = Some(ModelPicker {
+            rows: vec![
+                ("first".into(), "Anthropic".into()),
+                ("second".into(), "Ollama LOCAL".into()),
+            ],
+            ..Default::default()
+        });
+        app.on_key(Key::Char('l'));
+        assert_eq!(app.on_key(Key::Enter), Action::SelectModel("second".into()));
+        assert_eq!(app.input_text(), "draft");
+        app.model_picker = Some(ModelPicker::default());
+        assert_eq!(app.on_key(Key::Enter), Action::None);
+        app.on_key(Key::Esc);
+        assert!(app.model_picker.is_none());
+        assert_eq!(app.input_text(), "draft");
     }
 }

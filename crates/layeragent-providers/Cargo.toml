@@ -6,6 +6,8 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+fs2 = "0.4"
+directories = "6"
 layeragent-protocol.workspace = true
 layeragent-config.workspace = true
 serde.workspace = true
@@ -20,7 +22,7 @@ uuid.workspace = true
 sha2.workspace = true
 hex.workspace = true
 base64 = "0.22"
-keyring = { version = "3", features = ["linux-native", "apple-native", "windows-native"] }
+keyring = { version = "3", features = ["linux-native-sync-persistent", "crypto-rust", "vendored", "apple-native", "windows-native"] }
 
 [dev-dependencies]
 tempfile.workspace = true

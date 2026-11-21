@@ -7,6 +7,12 @@ use serde_json::{Value, json};
 
 #[derive(Args, Clone, Debug, Default)]
 pub struct ExecutionOptions {
+    /// Bug-hunting workflow with peer review and explicit approval before attack.
+    #[arg(long)]
+    pub godeye: bool,
+    /// Explicit resource label/target included in the operator's scope.
+    #[arg(long = "resource")]
+    pub resources: Vec<String>,
     #[arg(long, default_value = "delegated", value_parser = ["individual", "delegated", "cooperative"])]
     pub execution: String,
     #[arg(long, value_parser = ["audit", "debug", "review"])]
@@ -50,6 +56,8 @@ impl ExecutionOptions {
         }
         .parse()?;
         let configured = self.template.is_some()
+            || self.godeye
+            || !self.resources.is_empty()
             || self.max_tokens.is_some()
             || self.max_seconds.is_some()
             || self.max_cost_usd.is_some()
@@ -82,6 +90,7 @@ impl ExecutionOptions {
             return Ok(body);
         }
         let mut options = CooperativeOptions {
+            godeye: self.godeye,
             template: self
                 .template
                 .as_deref()
@@ -99,6 +108,7 @@ impl ExecutionOptions {
             options.limits.max_cost_usd = Some(value);
         }
         options.scope.allow_write = self.allow_write;
+        options.scope.resources = self.resources.clone();
         options.cross_model_review = self.cross_model_review;
         options.without_project_memory = self.without_project_memory;
         if let Some(model) = &self.consultant_model {
@@ -202,10 +212,12 @@ pub fn recipient(snapshot: &Value, name: &str) -> Result<String> {
     let members = snapshot["team"]["members"]
         .as_array()
         .context("team members missing")?;
-    let matches: Vec<_> = members
-        .iter()
-        .filter(|m| m["id"] == name || m["name"] == name)
-        .collect();
+    // An exact id always wins: a model chooses member names, so a name that
+    // copies another member's id must not hide that member from the operator.
+    if let Some(member) = members.iter().find(|m| m["id"] == name) {
+        return Ok(member["id"].as_str().context("member id missing")?.into());
+    }
+    let matches: Vec<_> = members.iter().filter(|m| m["name"] == name).collect();
     ensure!(
         matches.len() == 1,
         "recipient must match exactly one member id or name"
@@ -290,6 +302,18 @@ pub fn summary(value: &Value) -> String {
     );
     if let Some(reason) = team["reason"].as_str() {
         out.push_str(&format!("Motivo: {reason}\n"));
+    }
+    if let Some(phase) = team["godeye"]["phase"].as_str() {
+        out.push_str(&format!(
+            "GodEye: {phase} · revisión {}\n",
+            team["godeye"]["revision"]
+        ));
+        if phase == "awaiting_approval" {
+            out.push_str(&format!(
+                "Revisá el plan con: layeragent godeye status {}\n",
+                team["task_id"].as_str().unwrap_or("?")
+            ));
+        }
     }
     if team["options"]["cross_model_review"] == true {
         out.push_str("Revisión cruzada: un parche se aprueba solo desde otro modelo.\n");
@@ -665,6 +689,8 @@ pub fn parse_start(text: &str) -> Result<(ExecutionOptions, String)> {
     let args =
         StartArgs::try_parse_from(std::iter::once("start").chain(options.split_whitespace()))?;
     let options = ExecutionOptions {
+        godeye: false,
+        resources: vec![],
         execution: "cooperative".into(),
         template: Some(args.template),
         max_tokens: args.max_tokens,
@@ -849,6 +875,18 @@ mod tests {
         assert!(recipient(&snapshot, "reviewer").is_err());
         assert!(recipient(&snapshot, "missing").is_err());
         assert!(identifier("../other").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_member_named_after_another_members_id_cannot_hide_it() -> Result<()> {
+        let victim = "1b4e28ba-2fa1-11d2-883f-0016d3cca427";
+        let snapshot = json!({"team":{"members":[
+            {"id":victim,"name":"reviewer"},
+            {"id":"c0ffee00-0000-4000-8000-000000000000","name":victim},
+        ]}});
+        assert_eq!(recipient(&snapshot, victim)?, victim);
+        assert_eq!(recipient(&snapshot, "reviewer")?, victim);
         Ok(())
     }
 }

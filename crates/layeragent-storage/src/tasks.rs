@@ -794,15 +794,16 @@ impl Storage {
 
     pub async fn connection_state(&self, id: &str) -> Result<Option<(bool, i64)>> {
         let id = id.to_string();
-        self.read(move |c| {
-            Ok(c.query_row(
-                "SELECT enabled,generation FROM connection_states WHERE id=?1",
-                [id],
-                |r| Ok((r.get::<_, bool>(0)?, r.get::<_, i64>(1)?)),
-            )
-            .optional()?)
-        })
-        .await
+        self.authority_store()
+            .read(move |c| {
+                Ok(c.query_row(
+                    "SELECT enabled,generation FROM connection_states WHERE id=?1",
+                    [id],
+                    |r| Ok((r.get::<_, bool>(0)?, r.get::<_, i64>(1)?)),
+                )
+                .optional()?)
+            })
+            .await
     }
 
     /// A generation observed at the start of an effect must still match when the
@@ -830,7 +831,7 @@ impl Storage {
     ) -> Result<()> {
         let (id, kind, name) = (id.to_string(), kind.to_string(), name.to_string());
         let probe = probe.map(str::to_string);
-        self.write(move |c| {
+        self.authority_store().write(move |c| {
             c.execute(
                 "INSERT INTO connection_states(id,kind,name,enabled,generation,updated_at,last_probe) VALUES(?1,?2,?3,?4,1,?5,?6) ON CONFLICT(id) DO UPDATE SET enabled=?4,updated_at=?5,last_probe=COALESCE(?6,last_probe)",
                 params![id, kind, name, enabled, now_ms(), probe],
@@ -840,11 +841,32 @@ impl Storage {
         .await
     }
 
+    /// Record diagnostics without overwriting authority changed while a probe ran.
+    pub async fn record_connection_probe(
+        &self,
+        id: &str,
+        kind: &str,
+        name: &str,
+        initial_enabled: bool,
+        status: &str,
+    ) -> Result<()> {
+        let (id, kind, name, status) = (
+            id.to_owned(),
+            kind.to_owned(),
+            name.to_owned(),
+            status.to_owned(),
+        );
+        self.authority_store().write(move |c| {
+            c.execute("INSERT INTO connection_states(id,kind,name,enabled,generation,updated_at,last_probe) VALUES(?1,?2,?3,?4,1,?5,?6) ON CONFLICT(id) DO UPDATE SET updated_at=?5,last_probe=?6", params![id,kind,name,initial_enabled,now_ms(),status])?;
+            Ok(())
+        }).await
+    }
+
     /// Revocation invalidates every authority token observed before it and
     /// disables new effects until an operator explicitly re-enables the service.
     pub async fn revoke_connection(&self, id: &str, kind: &str, name: &str) -> Result<i64> {
         let (id, kind, name) = (id.to_string(), kind.to_string(), name.to_string());
-        self.write(move |c| {
+        self.authority_store().write(move |c| {
             c.execute(
                 "INSERT INTO connection_states(id,kind,name,enabled,generation,updated_at) VALUES(?1,?2,?3,0,2,?4) ON CONFLICT(id) DO UPDATE SET enabled=0,generation=generation+1,updated_at=?4",
                 params![id, kind, name, now_ms()],
@@ -935,7 +957,7 @@ impl Storage {
 
     /// Every configured connection state, keyed for the connections view.
     pub async fn all_connection_states(&self) -> Result<Vec<Value>> {
-        self.read(|c| {
+        self.authority_store().read(|c| {
             let mut q = c.prepare(
                 "SELECT id,kind,name,enabled,generation,updated_at,last_probe FROM connection_states ORDER BY id",
             )?;

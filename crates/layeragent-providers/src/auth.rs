@@ -42,7 +42,10 @@ fn api_key_entry(name: &str, provider: &Provider) -> Result<keyring::Entry> {
 /// The key never enters the configuration file or any assistant state; only
 /// the store holds it.
 pub fn store_api_key(name: &str, provider: &Provider, value: &str) -> Result<()> {
-    ensure!(!value.trim().is_empty(), "the credential is empty");
+    ensure!(
+        value.trim().len() >= 16,
+        "credential must be at least 16 bytes"
+    );
     ensure!(
         !value.contains('\n') && !value.contains('\r'),
         "the credential must be a single line"
@@ -70,6 +73,10 @@ pub async fn credential(
     if let Some(key) = &p.key_env {
         let value = std::env::var(key)
             .with_context(|| format!("missing credential environment variable {key}"))?;
+        ensure!(
+            value.trim().len() >= 16,
+            "credential must be at least 16 bytes"
+        );
         layeragent_protocol::redact::register_secret(&value);
         return Ok(Some(value));
     }
@@ -78,6 +85,10 @@ pub async fn credential(
     if let Ok(value) = api_key_entry(name, p)?.get_password()
         && !value.is_empty()
     {
+        ensure!(
+            value.trim().len() >= 16,
+            "credential must be at least 16 bytes"
+        );
         layeragent_protocol::redact::register_secret(&value);
         return Ok(Some(value));
     }
@@ -107,7 +118,7 @@ pub async fn credential(
             response.status().is_success(),
             "OAuth refresh rejected; login again"
         );
-        let v: Value = response.json().await?;
+        let v: Value = bounded_json(response).await?;
         token = token_from(v, token.refresh_token)?;
         register_token(&token);
         entry(name, p)?.set_password(&serde_json::to_string(&token)?)?;
@@ -127,7 +138,13 @@ fn token_from(v: Value, previous: Option<String>) -> Result<Token> {
             .context("OAuth response missing access_token")?
             .into(),
         refresh_token: v["refresh_token"].as_str().map(str::to_string).or(previous),
-        expires_at: now_ms() + v["expires_in"].as_i64().unwrap_or(3600) * 1000,
+        expires_at: now_ms().saturating_add(
+            v["expires_in"]
+                .as_i64()
+                .unwrap_or(3600)
+                .clamp(1, 31_536_000)
+                .saturating_mul(1000),
+        ),
     })
 }
 pub fn logout(name: &str, p: &Provider) -> Result<()> {
@@ -160,7 +177,7 @@ pub async fn login(name: &str, p: &Provider) -> Result<()> {
             response.status().is_success(),
             "device authorization rejected"
         );
-        let v: Value = response.json().await?;
+        let v: Value = bounded_json(response).await?;
         eprintln!(
             "Open {} and enter {}",
             v["verification_uri"]
@@ -187,7 +204,7 @@ pub async fn login(name: &str, p: &Provider) -> Result<()> {
                 ])
                 .send()
                 .await?;
-            let v: Value = response.json().await?;
+            let v: Value = bounded_json(response).await?;
             match v["error"].as_str() {
                 Some("authorization_pending") => continue,
                 Some("slow_down") => {
@@ -243,7 +260,7 @@ pub async fn login(name: &str, p: &Provider) -> Result<()> {
             response.status().is_success(),
             "OAuth code exchange rejected"
         );
-        token_from(response.json().await?, None)?
+        token_from(bounded_json(response).await?, None)?
     };
     register_token(&token);
     entry(name, p)?
@@ -251,6 +268,21 @@ pub async fn login(name: &str, p: &Provider) -> Result<()> {
         .context("secure credential store unavailable; tokens were not written to plaintext")?;
     eprintln!("OAuth credentials saved in the OS keyring.");
     Ok(())
+}
+
+async fn bounded_json(response: reqwest::Response) -> Result<Value> {
+    use futures_util::StreamExt;
+    let mut stream = response.bytes_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        ensure!(
+            bytes.len() + chunk.len() <= 1024 * 1024,
+            "OAuth response exceeds limit"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 #[cfg(test)]

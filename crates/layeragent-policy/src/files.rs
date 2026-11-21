@@ -28,6 +28,10 @@ struct OpenHow {
     resolve: u64,
 }
 fn open_at(root: RawFd, path: &str, flags: i32, mode: u32) -> Result<File> {
+    open_at_bytes(root, path.as_bytes(), flags, mode)
+}
+/// Same resolver as [`open_at`] for names that are not UTF-8.
+fn open_at_bytes(root: RawFd, path: &[u8], flags: i32, mode: u32) -> Result<File> {
     let path = CString::new(path)?;
     // BENEATH | NO_MAGICLINKS | NO_SYMLINKS | NO_XDEV. Never weaken on ENOSYS.
     let how = OpenHow {
@@ -348,6 +352,15 @@ impl FileBroker {
             .try_lock_exclusive()
             .context("project broker busy")?;
         let mutation = crate::operation(tool)? != crate::Operation::Read;
+        if mutation {
+            let path = args["path"].as_str().context("path required")?;
+            ensure!(
+                !path
+                    .split('/')
+                    .any(|p| ["AGENTS.md", "GEMINI.md"].contains(&p)),
+                "project instructions require operator editing"
+            );
+        }
         let verify = || {
             self.check_source()?;
             check()
@@ -594,6 +607,62 @@ fn reviewed_bytes(path: &Path) -> Result<Vec<u8>> {
     Ok(raw)
 }
 
+/// Holds a root descriptor; reads cannot follow replacement symlinks or mounts.
+pub struct ConfinedReader {
+    root: File,
+}
+impl ConfinedReader {
+    pub fn new(path: &Path) -> Result<Self> {
+        Ok(Self {
+            root: std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(path)?,
+        })
+    }
+    pub fn open(&self, relative: &Path) -> Result<File> {
+        let file = open_at(
+            self.root.as_raw_fd(),
+            relative.to_str().context("non-UTF8 path")?,
+            libc::O_RDONLY | libc::O_NONBLOCK,
+            0,
+        )?;
+        let metadata = file.metadata()?;
+        ensure!(
+            metadata.is_file() && metadata.nlink() == 1,
+            "regular file without hardlink aliases required"
+        );
+        Ok(file)
+    }
+
+    /// Opens a workspace file for change inventory only (hashing and review).
+    ///
+    /// Unlike [`ConfinedReader::open`], which file tools use and which refuses
+    /// hardlink aliases, an inventory must observe every regular file: refusing
+    /// an aliased file would make it vanish from review evidence. The same
+    /// confined resolver is used (no symlinks, no mounts, no escape from the
+    /// root, `O_NOFOLLOW`), the name is passed as raw bytes so non-UTF-8 names
+    /// are not dropped, and `fstat` on the opened descriptor must show a
+    /// regular file. Returns the file and whether it has hardlink aliases.
+    pub fn open_inventory(&self, relative: &Path) -> Result<(File, bool)> {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = relative.as_os_str().as_bytes();
+        ensure!(
+            !bytes.is_empty() && !relative.is_absolute(),
+            "relative path required"
+        );
+        let file = open_at_bytes(
+            self.root.as_raw_fd(),
+            bytes,
+            libc::O_RDONLY | libc::O_NONBLOCK,
+            0,
+        )?;
+        let metadata = file.metadata()?;
+        ensure!(metadata.is_file(), "regular file required");
+        Ok((file, metadata.nlink() > 1))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -743,6 +812,33 @@ mod tests {
             })
             .unwrap();
         assert!(!outside.path().join("moved/escape").exists());
+    }
+    #[test]
+    fn inventory_open_observes_hardlinks_and_raw_names_but_tools_still_refuse_them() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("Makefile"), "evil").unwrap();
+        std::fs::create_dir(d.path().join("node_modules")).unwrap();
+        std::fs::hard_link(d.path().join("Makefile"), d.path().join("node_modules/.a")).unwrap();
+        let raw = std::ffi::OsStr::from_bytes(b"bad\xffname");
+        std::fs::write(d.path().join(raw), "x").unwrap();
+        std::fs::write(outside.path().join("secret"), "s").unwrap();
+        std::os::unix::fs::symlink(outside.path(), d.path().join("link")).unwrap();
+        std::fs::create_dir(d.path().join("dir")).unwrap();
+        let reader = ConfinedReader::new(d.path()).unwrap();
+        // Tool reads keep refusing aliases.
+        assert!(reader.open(Path::new("Makefile")).is_err());
+        // Inventory sees the aliased file and says so.
+        let (mut file, hardlinked) = reader.open_inventory(Path::new("Makefile")).unwrap();
+        let mut text = String::new();
+        file.read_to_string(&mut text).unwrap();
+        assert_eq!((text.as_str(), hardlinked), ("evil", true));
+        let (_, hardlinked) = reader.open_inventory(Path::new(raw)).unwrap();
+        assert!(!hardlinked);
+        for path in ["link/secret", "link", "dir", "../x", "/etc/passwd", ""] {
+            assert!(reader.open_inventory(Path::new(path)).is_err(), "{path}");
+        }
     }
     #[test]
     fn reads_are_paged_but_keep_the_full_file_hash() {

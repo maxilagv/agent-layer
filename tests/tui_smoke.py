@@ -16,6 +16,7 @@ import termios
 import threading
 import time
 from system_smoke import Model
+from terminal_screen import TextScreen
 
 # LayerAgent refuses private directories below symlinks; macOS reaches its
 # temporary directory through one (/var -> /private/var).
@@ -39,13 +40,16 @@ def main():
         process = subprocess.Popen(command + ['tui', '--workspace', str(workspace)], stdin=slave, stdout=slave, stderr=slave, env=dict(os.environ, TERM='xterm-256color'), start_new_session=True)
         os.close(slave)
         captured = bytearray()
+        screen = TextScreen(100, 24)
 
         def until(predicate, seconds=20):
             deadline = time.monotonic() + seconds
             while time.monotonic() < deadline:
                 if select.select([master], [], [], .05)[0]:
                     try:
-                        captured.extend(os.read(master, 65536))
+                        chunk = os.read(master, 65536)
+                        captured.extend(chunk)
+                        screen.feed(chunk)
                     except OSError:
                         pass
                 if predicate():
@@ -83,6 +87,26 @@ def main():
                 assert connection.execute('SELECT count(*) FROM context_checkpoints').fetchone()[0] == 1
                 assert connection.execute('SELECT count(*) FROM messages').fetchone()[0] >= 2
                 assert connection.execute('SELECT count(*) FROM turns').fetchone()[0] == 1
+            # Submit a build during a slow plan. The TUI keeps the draft and
+            # follows the plan until idle. Enter then starts exactly one build.
+            os.write(master, b'/plan slow task across restart: prepare the fixture plan\r')
+            until(lambda: 'Corregir tarea' in screen.text())
+            os.write(master, b'/build verify fixture\r')
+            until(lambda: 'El comando' in screen.text() and '/build verify fixture' in screen.text())
+            until(lambda: 'Nuevo mensaje' in screen.text())
+            with sqlite3.connect(database) as connection:
+                assert connection.execute('SELECT count(*) FROM tasks').fetchone()[0] == 2
+            os.write(master, b'\r')
+            until(lambda: 'Corregir tarea' in screen.text())
+            until(lambda: 'Nuevo mensaje' in screen.text())
+            with sqlite3.connect(database) as connection:
+                tasks = connection.execute(
+                    'SELECT mode, state, session_id, objective, error FROM tasks ORDER BY created_at'
+                ).fetchall()
+            assert [row[0] for row in tasks] == ['normal', 'plan', 'normal'], tasks
+            assert all(row[1] == 'completed' for row in tasks), tasks
+            assert tasks[0][2] and len({row[2] for row in tasks}) == 1, tasks
+            assert tasks[-1][3].endswith('The operator adds: verify fixture'), tasks
             os.write(master, b'\x03')
             # Keep consuming the farewell animation. A PTY has a small output
             # buffer; waiting without reading can block the terminal writer and

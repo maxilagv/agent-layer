@@ -4,11 +4,16 @@ After=network-online.target postgresql.service
 Wants=network-online.target
 
 [Service]
+ProtectClock=true
+ProtectKernelLogs=true
+RestrictRealtime=true
+LockPersonality=true
 Type=simple
 User=layeragent-coordinator
 Group=layeragent-coordinator
 ExecStart=/usr/local/bin/layeragent remote coordinator --config /etc/layeragent-remote/coordinator.json
 EnvironmentFile=/etc/layeragent-remote/coordinator.env
+ExecStartPre=/usr/bin/chmod 600 /etc/layeragent-remote/coordinator.env
 Restart=on-failure
 RestartSec=5
 KillMode=control-group

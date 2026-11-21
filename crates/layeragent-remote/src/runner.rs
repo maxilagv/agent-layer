@@ -150,6 +150,19 @@ impl Journal {
         )?;
         self.activity(job, state)
     }
+    fn reject(
+        &self,
+        job: &str,
+        digest: &str,
+        retry_safe: bool,
+        ciphertext: &str,
+    ) -> Result<(String, String)> {
+        if let Some(previous) = self.begin(job, digest, retry_safe)? {
+            return Ok(previous);
+        }
+        self.finish(job, "failed", ciphertext)?;
+        Ok(("failed".into(), ciphertext.into()))
+    }
     fn activity(&self, job: &str, state: &str) -> Result<()> {
         self.db.execute(
             "INSERT INTO activity(job,state,at_ms) VALUES(?1,?2,?3)",
@@ -189,6 +202,30 @@ impl Journal {
         Ok(())
     }
 }
+pub(crate) fn validate_lease_identity(
+    assignment: &Assignment,
+    enrollment: &Enrollment,
+    owner: &str,
+) -> Result<()> {
+    assignment.envelope.verify("job", owner)?;
+    let h = &assignment.envelope.payload.header;
+    let l = &assignment.lease;
+    let r = &enrollment.request;
+    ensure!(
+        h.version == REMOTE_VERSION
+            && h.id == l.job
+            && h.runner == r.runner
+            && l.runner == r.runner
+            && h.device == r.device
+            && h.account == r.account
+            && h.project == r.project
+            && h.epoch == l.epoch
+            && h.epoch == enrollment.epoch
+            && h.policy_revision == l.policy_revision,
+        "lease is not bound to the signed job and recipient"
+    );
+    Ok(())
+}
 fn validate_assignment(
     assignment: &Assignment,
     enrollment: &Enrollment,
@@ -196,7 +233,7 @@ fn validate_assignment(
     task: &Task,
     grant: &McpGrant,
 ) -> Result<()> {
-    assignment.envelope.verify("job", owner)?;
+    validate_lease_identity(assignment, enrollment, owner)?;
     let h = &assignment.envelope.payload.header;
     let l = &assignment.lease;
     let r = &enrollment.request;
@@ -234,7 +271,7 @@ fn validate_assignment(
             && h.expires_at_ms > time
             && h.expires_at_ms
                 .checked_sub(h.issued_at_ms)
-                .is_some_and(|lifetime| (1..=86_400_000).contains(&lifetime))
+                .is_some_and(|lifetime| (1..=3_600_000).contains(&lifetime))
             && l.expires_at_ms > time
             && l.expires_at_ms <= time + LEASE_MS + 30_000,
         "expired task or clock outside tolerance"
@@ -393,9 +430,20 @@ pub async fn run(
             continue;
         };
         check_authority(&config.grant, &grant_digest, &authority_files)?;
-        assignment
-            .envelope
-            .verify("job", &config.owner_signing_key)?;
+        if validate_lease_identity(&assignment, &enrollment, &config.owner_signing_key).is_err() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        }
+        let digest = layeragent_policy::digest(&serde_json::to_vec(&assignment.envelope)?);
+        let permit = Arc::new(Permit {
+            job: assignment.lease.job.clone(),
+            deadline: AtomicI64::new(started.saturating_add(assignment.lease.valid_for_ms)),
+            cancel: cancel.child_token(),
+            state: state.clone(),
+            grant: config.grant.clone(),
+            grant_digest: grant_digest.clone(),
+            authority_files: authority_files.clone(),
+        });
         let task = keys
             .decrypt::<Task>(&assignment.envelope.payload.ciphertext)
             .and_then(|task| {
@@ -406,17 +454,40 @@ pub async fn run(
                     &task,
                     &grant,
                 )?;
+                permit.check()?;
                 Ok(task)
             });
         let task = match task {
             Ok(task) => task,
             Err(_) => {
-                let completion=keys.sign("completion",Completion{lease:assignment.lease,outcome:"failed".into(),ciphertext:crypto::encrypt(&json!({"state":"rejected","reason":"local project, destination, schema or capability policy rejected this job"}),std::slice::from_ref(&config.owner_encryption_key))?})?;
+                // Persist rejection before signing. A later delivery of the same
+                // job must replay this outcome, never execute an acknowledged rejection.
+                let rejection = crypto::encrypt(
+                    &json!({"state":"rejected","reason":"local policy or execution permit rejected this job before execution"}),
+                    std::slice::from_ref(&config.owner_encryption_key),
+                )?;
+                let (outcome, ciphertext) = match journal.reject(
+                    &assignment.lease.job,
+                    &digest,
+                    assignment.envelope.payload.header.retry_safe,
+                    &rejection,
+                ) {
+                    Ok(prior) => prior,
+                    Err(_) => continue, // An uncertain prior mutation cannot become a rejection.
+                };
+                let completion = keys.sign(
+                    "completion",
+                    Completion {
+                        lease: assignment.lease,
+                        outcome,
+                        ciphertext,
+                    },
+                )?;
+                journal.record_completion(&completion)?;
                 let _ = client.post::<_, Value>("complete", &completion).await;
                 continue;
             }
         };
-        let digest = layeragent_policy::digest(&serde_json::to_vec(&assignment.envelope)?);
         let prior = journal.begin(
             &assignment.lease.job,
             &digest,
@@ -433,17 +504,10 @@ pub async fn run(
                 )?,
             ),
             Ok(None) => {
-                let permit = Arc::new(Permit {
-                    job: lease.job.clone(),
-                    deadline: AtomicI64::new(started + lease.valid_for_ms),
-                    cancel: cancel.child_token(),
-                    state: state.clone(),
-                    grant: config.grant.clone(),
-                    grant_digest: grant_digest.clone(),
-                    authority_files: authority_files.clone(),
-                });
-                permit.check()?;
-                let work = timed_execute(&task, &config, broker.clone(), permit.clone());
+                let work = async {
+                    permit.check()?;
+                    timed_execute(&task, &config, broker.clone(), permit.clone()).await
+                };
                 tokio::pin!(work);
                 let mut heartbeat = tokio::time::interval(Duration::from_secs(HEARTBEAT_SECS));
                 heartbeat.tick().await;
@@ -521,6 +585,7 @@ pub async fn run(
             {
                 break;
             }
+            tokio::select! { _ = cancel.cancelled() => break, _ = tokio::time::sleep(Duration::from_secs(1)) => {} }
         }
     }
     Ok(())
@@ -680,6 +745,34 @@ pub(crate) fn snapshot_project(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rejection_is_durable_and_cannot_overwrite_an_uncertain_effect() {
+        let state = tempfile::tempdir().unwrap();
+        let journal = Journal::open(state.path()).unwrap();
+        assert_eq!(
+            journal
+                .reject("rejected", "digest", false, "rejection")
+                .unwrap(),
+            ("failed".into(), "rejection".into())
+        );
+        assert_eq!(
+            journal.begin("rejected", "digest", false).unwrap(),
+            Some(("failed".into(), "rejection".into()))
+        );
+        journal.begin("uncertain", "other", false).unwrap();
+        assert!(
+            journal
+                .reject("uncertain", "other", false, "misleading")
+                .is_err()
+        );
+        journal.finish("uncertain", "completed", "success").unwrap();
+        assert_eq!(
+            journal
+                .reject("uncertain", "other", false, "misleading")
+                .unwrap(),
+            ("completed".into(), "success".into())
+        );
+    }
     #[test]
     fn uncertain_mutations_are_never_replayed() {
         let state = tempfile::tempdir().unwrap();

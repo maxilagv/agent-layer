@@ -35,6 +35,17 @@ fn integration_gate(team: &str) -> Result<Gate> {
 }
 
 /// The runtime-owned directory holding a team's worktrees.
+/// Stops every terminal still running in a member worktree and waits for it
+/// to exit before the runtime rewrites that worktree. A live process could
+/// otherwise swap paths for symbolic links while brokered Git writes there.
+pub(crate) async fn quiesce_worktree(engine: &Engine, worktree: &Path) -> Result<()> {
+    let terminals = engine.tools.terminals.clone();
+    let worktree = worktree.to_path_buf();
+    tokio::task::spawn_blocking(move || terminals.close_workspace(&worktree))
+        .await
+        .context("terminal shutdown task failed")?
+}
+
 pub(crate) fn team_area(engine: &Engine, team: &str) -> Result<PathBuf> {
     validate_name(team)?;
     Ok(engine.state_home.join("teams").join(team))
@@ -98,6 +109,7 @@ pub(crate) async fn prepare_worktree(
         .as_deref()
         .context("write access without a team worktree")?;
     let worktree = git_team::ensure_under(&area, Path::new(worktree))?;
+    quiesce_worktree(engine, &worktree).await?;
     let mut notices = Vec::new();
     let state = store
         .team_writer_state(&context.team_id, &context.member_id)
@@ -128,7 +140,7 @@ pub(crate) async fn prepare_worktree(
             let worktree = worktree.clone();
             async move {
                 std::fs::write(&file, &body)?;
-                git_team::receive(&worktree, &file).await
+                git_team::receive(project, &worktree, &file).await
             }
         })
         .await;
@@ -179,8 +191,9 @@ impl EngineTeamControl {
                 let mut result = store.team_release_write(team, member).await?;
                 if let (Some(worktree), Some(base)) = (&state.worktree, &state.base) {
                     let worktree = PathBuf::from(worktree);
+                    let project = self.project(ctx).await?;
                     let files = with_scratch(&self.engine, team, "status", |file| async move {
-                        git_team::diff(&worktree, base, &file).await
+                        git_team::diff(&project, &worktree, base, &file).await
                     })
                     .await
                     .unwrap_or_default();
@@ -271,6 +284,7 @@ impl EngineTeamControl {
         if state.stale {
             let project = self.project(ctx).await?;
             let area = team_area(&self.engine, team)?;
+            quiesce_worktree(&self.engine, &worktree).await?;
             let (synced, conflicts) =
                 git_team::sync(&project, &worktree, &base, &area.join("tmp")).await?;
             store.team_worktree_synced(team, member, &synced).await?;
@@ -281,11 +295,12 @@ impl EngineTeamControl {
                 );
             }
         }
+        let project = self.project(ctx).await?;
         let (files, body) = with_scratch(&self.engine, team, "submit", |file| {
             let (worktree, base) = (worktree.clone(), base.clone());
             async move {
-                let files = git_team::diff(&worktree, &base, &file).await?;
-                Ok((files, std::fs::read(&file)?))
+                let files = git_team::diff(&project, &worktree, &base, &file).await?;
+                Ok((files, layeragent_tools::git::read_patch(&file)?))
             }
         })
         .await?;
@@ -478,6 +493,7 @@ impl EngineTeamControl {
                 anyhow::anyhow!("this work reserves paths, so its recipient has to write: {error}; submit the changes first, or hand the work to a member on a model that can write")
             })?;
         }
+        let project = self.project(ctx).await?;
         let mut carry = None;
         if let (Some(worktree), Some(base)) = (&state.worktree, &state.base)
             && !claims.is_empty()
@@ -485,8 +501,9 @@ impl EngineTeamControl {
             let worktree = PathBuf::from(worktree);
             carry = with_scratch(&self.engine, team, "handoff", |file| {
                 let (worktree, base, claims) = (worktree.clone(), base.clone(), claims.clone());
+                let project = project.clone();
                 async move {
-                    let files: Vec<String> = git_team::diff(&worktree, &base, &file)
+                    let files: Vec<String> = git_team::diff(&project, &worktree, &base, &file)
                         .await?
                         .into_iter()
                         .filter(|file| {
@@ -501,11 +518,11 @@ impl EngineTeamControl {
                     if files.is_empty() {
                         return Ok(None);
                     }
-                    git_team::diff_paths(&worktree, &base, &files, &file).await?;
+                    git_team::diff_paths(&project, &worktree, &base, &files, &file).await?;
                     Ok(Some(PatchCarry {
                         base,
                         files,
-                        body: std::fs::read(&file)?,
+                        body: layeragent_tools::git::read_patch(&file)?,
                     }))
                 }
             })
@@ -516,7 +533,11 @@ impl EngineTeamControl {
             .await?;
         if result.get("carried_patch").is_some()
             && let (Some(carry), Some(worktree), Some(base)) = (carry, &state.worktree, &state.base)
-            && let Err(error) = git_team::revert(Path::new(worktree), base, &carry.files).await
+            && let Err(error) = async {
+                quiesce_worktree(&self.engine, Path::new(worktree)).await?;
+                git_team::revert(&project, Path::new(worktree), base, &carry.files).await
+            }
+            .await
         {
             // The paths are no longer reserved for the sender, so these copies
             // can never be submitted; they only linger in its worktree.
@@ -573,7 +594,11 @@ impl Engine {
             && let Some(old) = base.clone()
             && let Ok(area) = team_area(self, team)
         {
-            match git_team::sync(project, &path, &old, &area.join("tmp")).await {
+            let synced = async {
+                quiesce_worktree(self, &path).await?;
+                git_team::sync(project, &path, &old, &area.join("tmp")).await
+            };
+            match synced.await {
                 Ok((synced, _)) => base = Some(synced),
                 Err(error) => {
                     tracing::warn!(%error, team, member, "stale worktree could not be synced before retiring; its changes are kept against the old base");
@@ -586,11 +611,11 @@ impl Engine {
             let captured = async {
                 let file = scratch_file(self, team, "retain")?;
                 let result = async {
-                    let files = git_team::diff(&path, &base, &file).await?;
+                    let files = git_team::diff(project, &path, &base, &file).await?;
                     Ok::<_, anyhow::Error>(PatchCarry {
                         base: base.clone(),
                         files,
-                        body: std::fs::read(&file)?,
+                        body: layeragent_tools::git::read_patch(&file)?,
                     })
                 }
                 .await;

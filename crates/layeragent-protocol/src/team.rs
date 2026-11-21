@@ -214,6 +214,9 @@ impl TeamLimits {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct CooperativeOptions {
+    /// Opt in to the audit -> peer review -> operator approval -> attack workflow.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub godeye: bool,
     pub template: TeamTemplate,
     pub scope: CooperativeScope,
     pub limits: TeamLimits,
@@ -236,6 +239,34 @@ impl CooperativeOptions {
         result.scope.deliverables.sort();
         result.scope.deliverables.dedup();
         result.limits.validate()?;
+        ensure!(
+            !result.godeye
+                || (result.template == TeamTemplate::Audit && result.limits.max_members >= 3),
+            "GodEye requires the audit template and at least three members"
+        );
+        ensure!(
+            !result.godeye
+                || (!result.scope.resources.is_empty()
+                    && result
+                        .scope
+                        .resources
+                        .iter()
+                        .all(|r| !r.trim().is_empty() && r.len() <= 4096)),
+            "GodEye requires explicit operator resources (1..4096 bytes each)"
+        );
+        if result.godeye {
+            ensure!(
+                result.scope.resources.iter().all(|r| {
+                    crate::redact::redact_text(r) == *r
+                        && !r.split_once("://").is_some_and(|(_, tail)| {
+                            tail.split(['/', '?', '#'])
+                                .next()
+                                .is_some_and(|authority| authority.contains('@'))
+                        })
+                }),
+                "GodEye resource scope must not contain credentials"
+            );
+        }
         ensure!(
             result.scope.resources.len() <= 256,
             "too many authorized resources"
@@ -590,6 +621,9 @@ pub struct TeamActivationContext {
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct TeamSnapshot {
+    /// Current workflow and exact reviewable plan. None for ordinary teams.
+    #[serde(default)]
+    pub godeye: Option<Value>,
     pub id: String,
     pub task_id: String,
     pub state: String,

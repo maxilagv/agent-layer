@@ -40,6 +40,8 @@ pub struct Session {
 #[derive(Default)]
 struct Inner {
     codes: HashMap<String, (i64, u32)>,
+    failed_attempts: u32,
+    blocked_until: i64,
     sessions: HashMap<String, Session>,
 }
 
@@ -62,10 +64,12 @@ impl SessionStore {
     /// Issues a fresh single-use code and drops every previous one.
     pub fn issue_code(&self) -> AccessCode {
         // Uppercase hexadecimal keeps the code easy to read and to type.
-        let code = random_token(8).to_ascii_uppercase();
+        let code = random_token(32).to_ascii_uppercase();
         let expires_at = now_ms() + self.code_ttl_ms;
         let mut inner = self.inner.lock().expect("session store poisoned");
         inner.codes.clear();
+        inner.failed_attempts = 0;
+        inner.blocked_until = 0;
         inner.codes.insert(code.clone(), (expires_at, 0));
         AccessCode { code, expires_at }
     }
@@ -74,6 +78,20 @@ impl SessionStore {
     pub fn redeem(&self, code: &str) -> Result<Session> {
         let code = code.trim().to_ascii_uppercase();
         let mut inner = self.inner.lock().expect("session store poisoned");
+        if inner.failed_attempts >= 5 && now_ms() >= inner.blocked_until {
+            inner.failed_attempts = 0;
+        }
+        ensure!(
+            inner.failed_attempts < 5,
+            "too many attempts; retry after the 30 second cooldown"
+        );
+        if !inner.codes.contains_key(&code) {
+            inner.failed_attempts += 1;
+            if inner.failed_attempts >= 5 {
+                inner.blocked_until = now_ms().saturating_add(30_000);
+            }
+            anyhow::bail!("invalid access code");
+        }
         let (expires_at, attempts) = inner
             .codes
             .get_mut(&code)
@@ -129,26 +147,30 @@ impl SessionStore {
 }
 
 /// URL-safe random token.
-pub fn random_token(bytes: usize) -> String {
-    use sha2::{Digest, Sha256};
-    let mut seed = Vec::new();
-    seed.extend_from_slice(&now_ms().to_le_bytes());
-    seed.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
-    seed.extend_from_slice(&(std::process::id() as u64).to_le_bytes());
-    let mut digest = Sha256::digest(&seed);
-    let mut out = String::new();
-    while out.len() < bytes {
-        out.push_str(&hex::encode(digest));
-        digest = Sha256::digest(digest);
-    }
-    out.truncate(bytes);
-    out
+pub fn random_token(characters: usize) -> String {
+    let mut entropy = vec![0u8; characters.div_ceil(2)];
+    getrandom::fill(&mut entropy).unwrap_or_else(|_| panic!("secure randomness unavailable"));
+    let mut token = hex::encode(entropy);
+    token.truncate(characters);
+    token
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn failed_guesses_have_a_bounded_cooldown() {
+        let store = SessionStore::new(60_000, 60_000);
+        let code = store.issue_code();
+        assert_eq!(code.code.len(), 32);
+        for _ in 0..5 {
+            assert!(store.redeem("wrong").is_err());
+        }
+        assert!(store.redeem(&code.code).is_err());
+        store.inner.lock().unwrap().blocked_until = now_ms() - 1;
+        assert!(store.redeem(&code.code).is_ok());
+    }
     #[test]
     fn a_code_is_single_use() {
         let store = SessionStore::new(60_000, 60_000);

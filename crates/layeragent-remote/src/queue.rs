@@ -54,6 +54,7 @@ impl Queue {
         let config: tokio_postgres::Config = dsn.parse()?;
         ensure!(
             !config.get_hosts().is_empty()
+                && config.get_hostaddrs().iter().all(|ip| ip.is_loopback())
                 && config.get_hosts().iter().all(|host| match host {
                     tokio_postgres::config::Host::Tcp(host) => host
                         .parse::<std::net::IpAddr>()
@@ -208,6 +209,14 @@ impl Queue {
         tx.commit().await?;
         Ok(())
     }
+    pub async fn transport_authorized(&self, certificate: &str) -> Result<bool> {
+        let mut db = self.db.lock().await;
+        let tx = db.transaction().await?;
+        self.authority(&tx).await?;
+        let allowed = Self::runner(&tx, certificate).await.is_ok();
+        tx.commit().await?;
+        Ok(allowed)
+    }
     async fn runner(tx: &Transaction<'_>, certificate: &str) -> Result<Enrollment> {
         let row = tx
             .query_opt(
@@ -257,7 +266,7 @@ impl Queue {
                 && h.expires_at_ms > time
                 && h.expires_at_ms
                     .checked_sub(h.issued_at_ms)
-                    .is_some_and(|lifetime| (1..=86_400_000).contains(&lifetime)),
+                    .is_some_and(|lifetime| (1..=3_600_000).contains(&lifetime)),
             "job lifetime rejected"
         );
         if let Some(row) = tx
@@ -593,7 +602,11 @@ mod tests {
                 .await
                 .is_err()
         );
-        queue.enroll(owner.sign("enrollment", enrollment)?).await?;
+        queue
+            .enroll(owner.sign("enrollment", enrollment.clone())?)
+            .await?;
+        assert!(queue.transport_authorized(&certificate).await?);
+        assert!(!queue.transport_authorized(&"z".repeat(64)).await?);
         let submit = |id: &str, read: bool| {
             owner.sign(
                 "job",
@@ -626,7 +639,23 @@ mod tests {
         queue.submit(first).await?;
         assert!(queue.claim(&"z".repeat(64)).await.is_err());
         let (a, b) = tokio::join!(queue.claim(&certificate), queue.claim(&certificate));
-        let assignment = a?.or(b?).context("assignment required")?;
+        let mut assignment = a?.or(b?).context("assignment required")?;
+        crate::runner::validate_lease_identity(
+            &assignment,
+            &enrollment,
+            &owner_public.signing_key,
+        )?;
+        let signed_job = assignment.lease.job.clone();
+        assignment.lease.job = "unrelated-mutation".into();
+        assert!(
+            crate::runner::validate_lease_identity(
+                &assignment,
+                &enrollment,
+                &owner_public.signing_key
+            )
+            .is_err()
+        );
+        assignment.lease.job = signed_job;
         let old = assignment.lease;
         let renewed = queue.renew(&certificate, old.clone()).await?;
         assert!(queue.renew(&certificate, old.clone()).await.is_err());
@@ -728,6 +757,7 @@ mod tests {
         )?;
         queue.control(revoke.clone()).await?;
         queue.control(revoke).await?;
+        assert!(!queue.transport_authorized(&certificate).await?);
         assert!(queue.claim(&certificate).await.is_err());
         assert!(queue.submit(submit("after-revoke", true)?).await.is_err());
         {

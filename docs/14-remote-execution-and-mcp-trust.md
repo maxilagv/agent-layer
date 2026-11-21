@@ -3,8 +3,9 @@
 LayerAgent's remote bridge is a Linux, personal, self-hosted control plane. It
 uses the existing CLI/TUI, a PostgreSQL coordinator and project-bound runners.
 The initial verified MCP integration is the application-owned project-files
-adapter. Arbitrary HTTP/stdio integrations remain disabled until an adapter can
-enforce their real effects. A tool's name, description or `readOnlyHint` never
+adapter. [External MCP connections](17-mcp-connections.md) now offer confined
+offline stdio and explicitly trusted HTTP account boundaries, separately from the
+file broker described here. A tool's name, description or `readOnlyHint` never
 creates a permission.
 
 ## Components and trust
@@ -444,3 +445,16 @@ Primary references: [MCP tools](https://modelcontextprotocol.io/specification/20
 [age format](https://c2sp.org/age@v1.1.0),
 [Landlock](https://docs.kernel.org/userspace-api/landlock.html) and
 [at-least-once delivery](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/standard-queues-at-least-once-delivery.html).
+
+## Local state and revocation limits
+
+Runner receipts and journals are private crash-recovery records, not tamper-proof
+attestations. An administrator or another process with the same account can edit
+or roll back them. Keep trusted evidence seals outside the runtime home when
+independent integrity verification is needed. `rea verify` requires both a seal
+and an independently pinned signing public key and checks record count and head.
+
+Job envelopes expire after at most one hour. Revocation and cancellation must
+still reach the coordinator; an isolated runner cannot discover an unseen
+revocation. Lease expiry and local authority checks stop work when their current
+authority expires. This bound is not instantaneous offline revocation.

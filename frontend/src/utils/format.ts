@@ -55,3 +55,8 @@ export function formatDuration(ms: number): string {
   if (minutes > 0) return `${minutes}m ${String(rest).padStart(2, '0')}s`;
   return `${rest}s`;
 }
+
+/** Reveal direction and invisible controls without altering the approved bytes. */
+export function safeReviewText(text: string): string {
+  return text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/gu, c => `\\u{${c.codePointAt(0)!.toString(16)}}`);
+}

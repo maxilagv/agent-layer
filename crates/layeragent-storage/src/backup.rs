@@ -3,6 +3,7 @@
 //! Callers must retain `runtime_lease` for the lifetime of every runtime using a home.
 use age::{secrecy::ExposeSecret, x25519};
 use anyhow::{Context, Result, ensure};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use fs2::FileExt;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -13,12 +14,27 @@ use std::{
     io::{Read, Write},
     path::{Component, Path, PathBuf},
 };
+use zeroize::Zeroize;
 
-const MAGIC: &[u8] = b"LAYERAGENT-BACKUP-1\n";
+const MAGIC: &[u8] = b"LAYERAGENT-BACKUP-2\n";
 const MAX_MANIFEST: u64 = 16 * 1024 * 1024;
 const MAX_FILES: usize = 100_000;
 const MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Plaintext snapshot staged inside the source home while archiving.
+const CREATE_STAGE: &str = ".layeragent-backup-stage-";
+/// Ciphertext being written next to the final archive.
+const PARTIAL_ARCHIVE: &str = ".layeragent-backup-partial-";
+/// Plaintext restore staged next to the destination until it is published.
+const RESTORE_STAGE: &str = ".layeragent-restore-stage-";
+/// Databases decrypted by `verify` for their integrity check.
+const VERIFY_STAGE: &str = ".layeragent-verify-stage-";
+/// Leftovers that might belong to a concurrent run are kept for this long.
+const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+/// No genuine archive is smaller: age header, one X25519 stanza, the signed
+/// manifest and an authenticated payload chunk.
+const MIN_ARCHIVE_BYTES: u64 = 300;
+const AGE_HEADER: &[u8] = b"age-encryption.org/v1\n";
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,7 +53,20 @@ pub struct Entry {
 }
 
 fn private_dir(path: &Path) -> Result<()> {
-    fs::create_dir_all(path)?;
+    if !path.exists() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+            && !parent.exists()
+        {
+            private_dir(parent)?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(path)?;
+        }
+        #[cfg(not(unix))]
+        fs::create_dir(path)?;
+    }
     ensure!(
         !fs::symlink_metadata(path)?.file_type().is_symlink(),
         "symlink directory refused"
@@ -46,6 +75,76 @@ fn private_dir(path: &Path) -> Result<()> {
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+/// A private staging directory with one of this module's prefixes. It is
+/// removed on drop; an interrupted run leaves it for `sweep` on the next run.
+fn stage_dir(prefix: &str, parent: &Path) -> Result<tempfile::TempDir> {
+    let stage = tempfile::Builder::new().prefix(prefix).tempdir_in(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(stage.path(), fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(stage)
+}
+/// Removes leftovers of interrupted runs: entries in `parent` named with
+/// `prefix`, owned by the same user as `owner`, and at least `older_than` old.
+/// Symlinks are never followed. Best effort: an entry that vanishes or cannot
+/// be removed does not fail the run that found it.
+fn sweep(
+    parent: &Path,
+    prefix: &str,
+    owner: &Path,
+    older_than: std::time::Duration,
+    legacy: bool,
+) -> Result<()> {
+    #[cfg(unix)]
+    let uid = {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(owner)?.uid()
+    };
+    #[cfg(not(unix))]
+    let _ = owner;
+    for entry in fs::read_dir(parent)? {
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        if path == owner {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // Earlier versions staged plaintext snapshots as `.tmpXXXXXX` in the home.
+        let legacy_stage = legacy
+            && name.len() == 10
+            && name.starts_with(".tmp")
+            && name[4..].bytes().all(|b| b.is_ascii_alphanumeric());
+        if !name.starts_with(prefix) && !legacy_stage {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.uid() != uid {
+                continue;
+            }
+        }
+        let age = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .unwrap_or_default();
+        if age < older_than {
+            continue;
+        }
+        if meta.is_dir() {
+            let _ = fs::remove_dir_all(&path);
+        } else if meta.is_file() && name.starts_with(prefix) {
+            let _ = fs::remove_file(&path);
+        }
     }
     Ok(())
 }
@@ -94,6 +193,11 @@ pub fn runtime_lease(home: &Path) -> Result<File> {
     home_lease(home, false)
 }
 
+/// Offline maintenance must not race active turns or artifact consumers.
+pub fn maintenance_lease(home: &Path) -> Result<File> {
+    home_lease(home, true)
+}
+
 /// Generate a native age identity without printing its secret. Keep it outside
 /// the runtime home and store a separate offline copy; lost keys cannot be recovered.
 pub fn keygen(path: &Path) -> Result<String> {
@@ -103,6 +207,42 @@ pub fn keygen(path: &Path) -> Result<String> {
     writeln!(output, "{}", identity.to_string().expose_secret())?;
     output.sync_all()?;
     Ok(identity.to_public().to_string())
+}
+/// Separate signing authority. Publish the returned public key through a trusted channel.
+pub fn signing_keygen(path: &Path) -> Result<String> {
+    reject_symlink_ancestors(path)?;
+    let mut secret = [0u8; 32];
+    getrandom::fill(&mut secret).map_err(|_| anyhow::anyhow!("secure randomness unavailable"))?;
+    let key = SigningKey::from_bytes(&secret);
+    let mut output = private_file(path)?;
+    output.write_all(&secret)?;
+    output.sync_all()?;
+    secret.zeroize();
+    Ok(hex::encode(key.verifying_key().as_bytes()))
+}
+fn signing_key(path: &Path) -> Result<SigningKey> {
+    reject_symlink_ancestors(path)?;
+    let meta = path.metadata()?;
+    ensure!(meta.is_file() && meta.len() == 32, "invalid signing key");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            meta.permissions().mode() & 0o077 == 0,
+            "signing key must have mode 0600"
+        );
+    }
+    let mut secret = [0u8; 32];
+    File::open(path)?.read_exact(&mut secret)?;
+    let key = SigningKey::from_bytes(&secret);
+    secret.zeroize();
+    Ok(key)
+}
+fn trusted_key(value: &str) -> Result<VerifyingKey> {
+    let bytes: [u8; 32] = hex::decode(value)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("trusted signer must be 32 bytes"))?;
+    Ok(VerifyingKey::from_bytes(&bytes)?)
 }
 fn identity(path: &Path) -> Result<x25519::Identity> {
     reject_symlink_ancestors(path)?;
@@ -121,54 +261,94 @@ fn identity(path: &Path) -> Result<x25519::Identity> {
         .parse()
         .map_err(|_| anyhow::anyhow!("invalid age identity"))
 }
+/// Whether one path component restores on every supported platform: no
+/// separators, drive or stream markers, control characters, trailing dots or
+/// spaces, or reserved Windows device names.
+pub fn portable_component(component: &str) -> bool {
+    let stem = component
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    !component.is_empty()
+        && component != "."
+        && component != ".."
+        && !component.contains(['/', '\\', ':'])
+        && !component.ends_with(['.', ' '])
+        && !component.chars().any(char::is_control)
+        && !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        && !(stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+}
+/// File names that usually hold credentials. Backups never carry them, so
+/// state that must survive a restore cannot use them.
+pub fn credential_name(name: &str) -> bool {
+    name == ".env"
+        || name.starts_with(".env.")
+        || name == "service.env"
+        || name == "credentials.json"
+        || name == "secrets.json"
+        || name.ends_with(".pem")
+        || name.ends_with(".key")
+}
 fn parts(path: &str) -> Result<Vec<&str>> {
     ensure!(
         !path.is_empty() && !path.contains('\\') && !path.contains(':') && !path.contains('\0'),
-        "invalid backup path"
+        "invalid backup path {path:?}"
     );
     ensure!(
         Path::new(path)
             .components()
             .all(|c| matches!(c, Component::Normal(_))),
-        "unsafe backup path"
+        "unsafe backup path {path:?}"
     );
     let p = path.split('/').collect::<Vec<_>>();
     ensure!(
         p.iter().all(|p| !p.is_empty() && *p != "." && *p != ".."),
-        "invalid backup path"
+        "invalid backup path {path:?}"
     );
-    for component in &p {
-        let stem = component
-            .split('.')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_uppercase();
-        ensure!(
-            !component.ends_with(['.', ' '])
-                && !component.bytes().any(|b| b < 32 || b == 127)
-                && !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-                && !(stem.len() == 4
-                    && (stem.starts_with("COM") || stem.starts_with("LPT"))
-                    && matches!(stem.as_bytes()[3], b'1'..=b'9')),
-            "nonportable backup path"
-        );
-    }
+    ensure!(
+        p.iter().all(|c| portable_component(c)),
+        "nonportable backup path {path:?}"
+    );
     Ok(p)
+}
+fn audit_key(p: &[&str]) -> bool {
+    matches!(p, ["data", _, "tenants", _, "audit-hmac.key"])
+}
+/// Skill trees are restored whole: dropping one file changes the skill's hash.
+fn skill_tree(p: &[&str]) -> bool {
+    matches!(
+        p,
+        ["skills" | "skill-versions", _, ..]
+            | [
+                "data",
+                _,
+                "tenants",
+                _,
+                "principals",
+                _,
+                "skills" | "skill-versions",
+                _,
+                ..
+            ]
+    )
 }
 fn allowed(path: &str) -> Result<bool> {
     let p = parts(path)?;
-    if p.iter().any(|name| {
-        *name == ".env"
-            || name.starts_with(".env.")
-            || *name == "service.env"
-            || *name == "credentials.json"
-            || *name == "secrets.json"
-            || name.ends_with(".pem")
-            || name.ends_with(".key")
-    }) {
+    // This private integrity key is restored only from the signed encrypted archive.
+    if audit_key(&p) {
+        return Ok(true);
+    }
+    if p.iter().any(|name| credential_name(name)) {
         return Ok(false);
     }
-    Ok(match p.as_slice() {
+    Ok(state_shape(&p))
+}
+/// The documented state allowlist, by path shape only.
+fn state_shape(p: &[&str]) -> bool {
+    match p {
         ["config.toml"] | ["SOUL.md"] => true,
         ["profiles", name] => name.ends_with(".toml"),
         ["skills" | "skill-versions", _, ..] => true,
@@ -187,7 +367,7 @@ fn allowed(path: &str) -> Result<bool> {
             ..,
         ] => true,
         _ => false,
-    })
+    }
 }
 fn database_path(path: &str) -> Result<bool> {
     Ok(matches!(
@@ -199,11 +379,9 @@ fn collect(home: &Path, dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
     for child in fs::read_dir(dir)? {
         let child = child?;
         let path = child.path();
-        let rel = path
-            .strip_prefix(home)?
-            .to_str()
-            .context("non-UTF8 backup path")?
-            .replace('\\', "/");
+        let relative = path.strip_prefix(home)?;
+        let utf8 = relative.to_str().is_some();
+        let rel = relative.to_string_lossy().replace('\\', "/");
         // Do not descend into excluded top-level material (including credentials).
         let top = rel.split('/').next().unwrap_or_default();
         if !matches!(
@@ -213,17 +391,33 @@ fn collect(home: &Path, dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
             continue;
         }
         let meta = fs::symlink_metadata(&path)?;
+        // A symlinked directory could hide state that belongs in the archive.
         ensure!(
             !meta.file_type().is_symlink(),
-            "backup refuses symlinks in included trees"
+            "backup refuses symlinks in included trees: {rel:?}"
         );
         if meta.is_dir() {
             collect(home, &path, files)?;
-        } else if allowed(&rel)? {
-            ensure!(meta.is_file(), "nonregular file refused");
-            ensure!(files.len() < MAX_FILES, "backup file count limit exceeded");
-            files.push(path);
+            continue;
         }
+        // Decide inclusion first: material outside the allowlist (quarantined
+        // drafts, caches) is never archived, so its names cannot fail a backup.
+        let shape = rel.split('/').collect::<Vec<_>>();
+        if !audit_key(&shape) && !state_shape(&shape) {
+            continue;
+        }
+        if !audit_key(&shape) && shape.iter().any(|name| credential_name(name)) {
+            ensure!(
+                !skill_tree(&shape),
+                "backup cannot archive {rel:?}: credential-like file names are never archived, and a skill restored without it would no longer match its review. Remove or rename the file"
+            );
+            continue;
+        }
+        ensure!(utf8, "backup cannot archive non-UTF-8 path {rel:?}");
+        parts(&rel).with_context(|| format!("backup cannot archive {rel:?}"))?;
+        ensure!(meta.is_file(), "nonregular file refused: {rel:?}");
+        ensure!(files.len() < MAX_FILES, "backup file count limit exceeded");
+        files.push(path);
     }
     Ok(())
 }
@@ -242,7 +436,8 @@ fn hash(reader: &mut dyn Read, writer: &mut dyn Write, length: u64) -> Result<St
 }
 /// Create a new encrypted archive; never overwrite an existing archive. Output
 /// must be outside the source home. Retention is a separate explicit operation.
-pub fn create(home: &Path, output: &Path, recipient: &str) -> Result<Manifest> {
+pub fn create(home: &Path, output: &Path, recipient: &str, signer: &Path) -> Result<Manifest> {
+    let signer = signing_key(signer)?;
     reject_symlink_ancestors(home)?;
     let home = home.canonicalize()?;
     reject_symlink_ancestors(output)?;
@@ -275,7 +470,16 @@ pub fn create(home: &Path, output: &Path, recipient: &str) -> Result<Manifest> {
     let public: x25519::Recipient = recipient
         .parse()
         .map_err(|_| anyhow::anyhow!("invalid age recipient"))?;
-    let stage = tempfile::tempdir_in(&home)?;
+    // Under the exclusive lease no other snapshot is running: anything staged
+    // in this home is plaintext left by an interrupted run.
+    let stage = stage_dir(CREATE_STAGE, &home)?;
+    sweep(
+        &home,
+        CREATE_STAGE,
+        stage.path(),
+        std::time::Duration::ZERO,
+        true,
+    )?;
     let mut sources = Vec::new();
     collect(&home, &home, &mut sources)?;
     sources.sort();
@@ -330,7 +534,7 @@ pub fn create(home: &Path, output: &Path, recipient: &str) -> Result<Manifest> {
         });
     }
     let manifest = Manifest {
-        format: 1,
+        format: 2,
         created_ms: layeragent_protocol::now_ms(),
         schema_version: crate::SCHEMA_VERSION,
         files,
@@ -342,13 +546,25 @@ pub fn create(home: &Path, output: &Path, recipient: &str) -> Result<Manifest> {
     );
     // Temporary ciphertext is private and only installed after age authentication
     // has been finalized and fsync has completed.
-    let mut ciphertext = tempfile::NamedTempFile::new_in(parent)?;
+    let mut ciphertext = tempfile::Builder::new()
+        .prefix(PARTIAL_ARCHIVE)
+        .tempfile_in(parent)?;
+    sweep(
+        parent,
+        PARTIAL_ARCHIVE,
+        ciphertext.path(),
+        STALE_AFTER,
+        false,
+    )?;
     let encryptor =
         age::Encryptor::with_recipients(std::iter::once(&public as &dyn age::Recipient))?;
     let mut writer = encryptor.wrap_output(ciphertext.as_file_mut())?;
     writer.write_all(MAGIC)?;
     writer.write_all(&(encoded.len() as u64).to_be_bytes())?;
     writer.write_all(&encoded)?;
+    let mut signed = MAGIC.to_vec();
+    signed.extend_from_slice(&encoded);
+    writer.write_all(&signer.sign(&signed).to_bytes())?;
     for entry in &manifest.files {
         let digest = hash(
             &mut File::open(stage.path().join(&entry.path))?,
@@ -370,7 +586,7 @@ fn sync_dir(path: &Path) -> Result<()> {
     let _ = path;
     Ok(())
 }
-fn read_manifest(reader: &mut dyn Read) -> Result<Manifest> {
+fn read_manifest(reader: &mut dyn Read, signer: &VerifyingKey) -> Result<Manifest> {
     let mut magic = vec![0; MAGIC.len()];
     reader.read_exact(&mut magic)?;
     ensure!(magic == MAGIC, "unsupported backup format");
@@ -380,9 +596,16 @@ fn read_manifest(reader: &mut dyn Read) -> Result<Manifest> {
     ensure!(size <= MAX_MANIFEST, "manifest size limit exceeded");
     let mut bytes = vec![0; size as usize];
     reader.read_exact(&mut bytes)?;
+    let mut signature = [0u8; 64];
+    reader.read_exact(&mut signature)?;
+    let mut signed = MAGIC.to_vec();
+    signed.extend_from_slice(&bytes);
+    signer
+        .verify_strict(&signed, &Signature::from_bytes(&signature))
+        .context("backup signer is not trusted or manifest changed")?;
     let manifest: Manifest = serde_json::from_slice(&bytes)?;
     ensure!(
-        manifest.format == 1 && manifest.schema_version <= crate::SCHEMA_VERSION,
+        manifest.format == 2 && manifest.schema_version <= crate::SCHEMA_VERSION,
         "unsupported backup version"
     );
     ensure!(
@@ -412,7 +635,19 @@ fn read_manifest(reader: &mut dyn Read) -> Result<Manifest> {
     }
     Ok(manifest)
 }
-fn unpack(archive: &Path, key: &Path, destination: Option<&Path>) -> Result<Manifest> {
+/// Where decrypted entries go: every file (restore), or only the databases
+/// whose integrity is checked (verify).
+#[derive(Clone, Copy)]
+enum Target<'a> {
+    All(&'a Path),
+    Databases(&'a Path),
+}
+fn unpack(
+    archive: &Path,
+    key: &Path,
+    target: Target<'_>,
+    trusted_signer: &str,
+) -> Result<Manifest> {
     reject_symlink_ancestors(archive)?;
     let archive_meta = archive.metadata()?;
     ensure!(
@@ -434,9 +669,14 @@ fn unpack(archive: &Path, key: &Path, destination: Option<&Path>) -> Result<Mani
     let identity = identity(key)?;
     let decryptor = age::Decryptor::new(File::open(archive)?)?;
     let mut reader = decryptor.decrypt(std::iter::once(&identity as &dyn age::Identity))?;
-    let manifest = read_manifest(&mut reader)?;
+    let manifest = read_manifest(&mut reader, &trusted_key(trusted_signer)?)?;
     for entry in &manifest.files {
-        let mut target: Box<dyn Write> = if let Some(base) = destination {
+        let base = match target {
+            Target::All(base) => Some(base),
+            Target::Databases(base) if database_path(&entry.path)? => Some(base),
+            Target::Databases(_) => None,
+        };
+        let mut target: Box<dyn Write> = if let Some(base) = base {
             let path = base.join(&entry.path);
             private_dir(path.parent().context("restore parent missing")?)?;
             Box::new(private_file(&path)?)
@@ -455,12 +695,54 @@ fn unpack(archive: &Path, key: &Path, destination: Option<&Path>) -> Result<Mani
     );
     Ok(manifest)
 }
-pub fn verify(archive: &Path, key: &Path) -> Result<Manifest> {
-    unpack(archive, key, None)
+/// The checks a restore applies to decrypted content before publishing it.
+/// `verify` runs the same ones, so an archive it accepts also restores.
+fn check_unpacked(stage: &Path, manifest: &Manifest) -> Result<()> {
+    for entry in &manifest.files {
+        if database_path(&entry.path)? {
+            let db = Connection::open_with_flags(
+                stage.join(&entry.path),
+                OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?;
+            let check: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+            ensure!(
+                check == "ok",
+                "restored database integrity check failed: {:?}",
+                entry.path
+            );
+            let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            ensure!(
+                version <= crate::SCHEMA_VERSION,
+                "restored database has an unsupported schema: {:?}",
+                entry.path
+            );
+        }
+    }
+    Ok(())
+}
+/// Decrypts and authenticates the whole archive and checks its databases as a
+/// restore would. Databases are staged privately and removed afterwards.
+pub fn verify(archive: &Path, key: &Path, trusted_signer: &str) -> Result<Manifest> {
+    let temp = std::env::temp_dir();
+    let stage = stage_dir(VERIFY_STAGE, &temp)?;
+    sweep(&temp, VERIFY_STAGE, stage.path(), STALE_AFTER, false)?;
+    let manifest = unpack(
+        archive,
+        key,
+        Target::Databases(stage.path()),
+        trusted_signer,
+    )?;
+    check_unpacked(stage.path(), &manifest)?;
+    Ok(manifest)
 }
 /// Restore into a new, nonexistent home. Never merges with existing data and
 /// never replaces an existing home, even if it is empty. Secrets must be reconnected.
-pub fn restore(archive: &Path, key: &Path, destination: &Path) -> Result<Manifest> {
+pub fn restore(
+    archive: &Path,
+    key: &Path,
+    destination: &Path,
+    trusted_signer: &str,
+) -> Result<Manifest> {
     reject_symlink_ancestors(destination)?;
     ensure!(
         !destination.exists(),
@@ -470,15 +752,35 @@ pub fn restore(archive: &Path, key: &Path, destination: &Path) -> Result<Manifes
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let stage = tempfile::tempdir_in(parent)?;
-    let manifest = unpack(archive, key, Some(stage.path()))?;
+    // Lock the parent to prevent competing LayerAgent restores; this also
+    // makes every restore stage left in it a leftover of an interrupted run.
+    // The home parent must be private to the operator, not writable by
+    // another user.
+    let guard_path = parent.join(".layeragent-restore.lock");
+    ensure!(!guard_path.is_symlink(), "symlink restore lock refused");
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let guard = options.open(guard_path)?;
+    guard
+        .try_lock_exclusive()
+        .context("another restore is active")?;
+    let stage = stage_dir(RESTORE_STAGE, parent)?;
+    sweep(
+        parent,
+        RESTORE_STAGE,
+        stage.path(),
+        std::time::Duration::ZERO,
+        false,
+    )?;
+    let manifest = unpack(archive, key, Target::All(stage.path()), trusted_signer)?;
+    check_unpacked(stage.path(), &manifest)?;
     for entry in &manifest.files {
         let path = stage.path().join(&entry.path);
-        if database_path(&entry.path)? {
-            let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            let check: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
-            ensure!(check == "ok", "restored database integrity check failed");
-        }
         OpenOptions::new().write(true).open(path)?.sync_all()?;
     }
     let mut directories = BTreeSet::new();
@@ -495,22 +797,7 @@ pub fn restore(archive: &Path, key: &Path, destination: &Path) -> Result<Manifes
     for directory in directories.into_iter().rev() {
         sync_dir(&directory)?;
     }
-    // Lock parent to prevent competing LayerAgent restores; refuse an existing
-    // destination again immediately before rename. Home parent must be private
-    // to the operator, not writable by another user.
-    let guard_path = parent.join(".layeragent-restore.lock");
-    ensure!(!guard_path.is_symlink(), "symlink restore lock refused");
-    let mut options = OpenOptions::new();
-    options.create(true).truncate(false).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let guard = options.open(guard_path)?;
-    guard
-        .try_lock_exclusive()
-        .context("another restore is active")?;
+    // Refuse an existing destination again immediately before rename.
     ensure!(
         !destination.exists(),
         "restore destination appeared during verification"
@@ -539,12 +826,18 @@ pub fn retain(directory: &Path, keep: usize) -> Result<usize> {
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
+        // Only files that look like LayerAgent archives count toward the
+        // retained set, so stray or truncated files cannot evict real ones.
         if let Some(id) = name
             .strip_prefix("layeragent-backup-")
             .and_then(|s| s.strip_suffix(".age"))
             && id.len() == 20
             && id.bytes().all(|b| b.is_ascii_digit())
+            && id.parse::<u128>().is_ok_and(|stamp| {
+                stamp <= (layeragent_protocol::now_ms().max(0) as u128) * 1_000_000
+            })
             && entry.file_type()?.is_file()
+            && looks_like_archive(&entry.path())?
         {
             archives.push((name, entry.path()));
         }
@@ -557,8 +850,47 @@ pub fn retain(directory: &Path, keep: usize) -> Result<usize> {
     Ok(remove)
 }
 
+/// An age file with an X25519 recipient, large enough to hold a backup.
+fn looks_like_archive(path: &Path) -> Result<bool> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.len() < MIN_ARCHIVE_BYTES {
+        return Ok(false);
+    }
+    let mut header = Vec::new();
+    File::open(path)?.take(4096).read_to_end(&mut header)?;
+    Ok(header.starts_with(AGE_HEADER)
+        && header.windows(10).any(|w| w == b"\n-> X25519")
+        && header.windows(5).any(|w| w == b"\n--- "))
+}
+
 #[cfg(test)]
 mod tests {
+    fn test_signer() -> String {
+        hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&[7; 32])
+                .verifying_key()
+                .as_bytes(),
+        )
+    }
+    fn create(
+        home: &std::path::Path,
+        output: &std::path::Path,
+        recipient: &str,
+    ) -> anyhow::Result<super::Manifest> {
+        let key = tempfile::NamedTempFile::new()?;
+        std::fs::write(key.path(), [7; 32])?;
+        super::create(home, output, recipient, key.path())
+    }
+    fn verify(archive: &std::path::Path, key: &std::path::Path) -> anyhow::Result<super::Manifest> {
+        super::verify(archive, key, &test_signer())
+    }
+    fn restore(
+        archive: &std::path::Path,
+        key: &std::path::Path,
+        dest: &std::path::Path,
+    ) -> anyhow::Result<super::Manifest> {
+        super::restore(archive, key, dest, &test_signer())
+    }
     use super::*;
     fn test_dir() -> Result<tempfile::TempDir> {
         // macOS /var is a system symlink; fixture paths use its physical parent.
@@ -581,6 +913,29 @@ mod tests {
         Ok((root, home, key, recipient))
     }
     #[test]
+    fn recipient_knowledge_cannot_forge_a_trusted_backup() -> Result<()> {
+        let (root, home, identity, recipient) = fixture()?;
+        let archive = root.path().join("valid.age");
+        create(&home, &archive, &recipient)?;
+        assert!(verify(&archive, &identity).is_ok());
+        let attacker = tempfile::NamedTempFile::new()?;
+        std::fs::write(attacker.path(), [8; 32])?;
+        let forged = root.path().join("forged.age");
+        super::create(&home, &forged, &recipient, attacker.path())?;
+        assert!(verify(&forged, &identity).is_err());
+        let destination = root.path().join("must-not-restore");
+        assert!(restore(&forged, &identity, &destination).is_err());
+        assert!(!destination.exists());
+        let wrong = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&[9; 32])
+                .verifying_key()
+                .as_bytes(),
+        );
+        assert!(super::verify(&archive, &identity, &wrong).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn encrypted_roundtrip_verifies_sqlite_and_excludes_secrets() -> Result<()> {
         let (root, home, key, recipient) = fixture()?;
         fs::write(home.join("service.env"), "TOKEN=must-not-back-up")?;
@@ -588,6 +943,14 @@ mod tests {
         fs::write(home.join("skills/example/SKILL.md"), "test skill")?;
         fs::write(home.join("skills/example/.env"), "TOKEN=also-excluded")?;
         let archive = root.path().join("snapshot.age");
+        // A skill would lose a file on restore: the backup names it and stops.
+        let refused = create(&home, &archive, &recipient).expect_err("must be refused");
+        assert!(
+            format!("{refused:#}").contains("skills/example/.env"),
+            "{refused:#}"
+        );
+        assert!(!archive.exists());
+        fs::remove_file(home.join("skills/example/.env"))?;
         let manifest = create(&home, &archive, &recipient)?;
         assert_eq!(manifest.files.len(), 3);
         assert!(!fs::read(&archive)?.windows(9).any(|w| w == b"persisted"));
@@ -732,23 +1095,143 @@ mod tests {
     }
     #[test]
     fn retention_preserves_unrelated_files() -> Result<()> {
-        let dir = test_dir()?;
-        for name in [
-            "layeragent-backup-00000000000000000001.age",
-            "layeragent-backup-00000000000000000002.age",
-            "other.age",
-            "layeragent-backup-not-a-timestamp.age",
-        ] {
-            fs::write(dir.path().join(name), "encrypted")?;
+        let (root, home, _, recipient) = fixture()?;
+        let dir = root.path().join("archives");
+        private_dir(&dir)?;
+        for stamp in 1..=2 {
+            create(
+                &home,
+                &dir.join(format!("layeragent-backup-{stamp:020}.age")),
+                &recipient,
+            )?;
         }
-        assert_eq!(retain(dir.path(), 1)?, 1);
-        assert!(dir.path().join("other.age").exists());
+        for name in ["other.age", "layeragent-backup-not-a-timestamp.age"] {
+            fs::copy(
+                dir.join("layeragent-backup-00000000000000000001.age"),
+                dir.join(name),
+            )?;
+        }
+        // Validly named files that are not archives neither count nor go.
+        for stamp in 3..=5 {
+            fs::write(
+                dir.join(format!("layeragent-backup-{stamp:020}.age")),
+                "encrypted",
+            )?;
+        }
+        assert_eq!(retain(&dir, 1)?, 1);
         assert!(
-            dir.path()
-                .join("layeragent-backup-not-a-timestamp.age")
+            !dir.join("layeragent-backup-00000000000000000001.age")
                 .exists()
         );
-        assert!(retain(dir.path(), 0).is_err());
+        assert!(
+            dir.join("layeragent-backup-00000000000000000002.age")
+                .exists()
+        );
+        assert!(
+            dir.join("layeragent-backup-00000000000000000005.age")
+                .exists()
+        );
+        assert!(dir.join("other.age").exists());
+        assert!(dir.join("layeragent-backup-not-a-timestamp.age").exists());
+        assert!(retain(&dir, 0).is_err());
+        Ok(())
+    }
+    #[test]
+    fn excluded_names_never_fail_a_backup_and_included_ones_are_named() -> Result<()> {
+        let (root, home, key, recipient) = fixture()?;
+        // A quarantined draft is not archived, so its name cannot break backups.
+        let draft = home.join("data/default/tenants/default/principals/p/skill-quarantine/x");
+        private_dir(&draft)?;
+        fs::write(draft.join("notes:v2.txt"), "draft")?;
+        let archive = root.path().join("snapshot.age");
+        let manifest = create(&home, &archive, &recipient)?;
+        assert!(
+            manifest
+                .files
+                .iter()
+                .all(|f| !f.path.contains("quarantine"))
+        );
+        verify(&archive, &key)?;
+        // An accepted skill with such a name is reported by path.
+        private_dir(&home.join("skills/x"))?;
+        fs::write(home.join("skills/x/notes:v2.txt"), "skill")?;
+        let refused = create(&home, &root.path().join("second.age"), &recipient)
+            .expect_err("must be refused");
+        assert!(
+            format!("{refused:#}").contains("skills/x/notes:v2.txt"),
+            "{refused:#}"
+        );
+        Ok(())
+    }
+    #[test]
+    fn interrupted_runs_leave_no_plaintext_behind() -> Result<()> {
+        let (root, home, key, recipient) = fixture()?;
+        // Plaintext left by an interrupted snapshot, old and new naming.
+        for stale in [".layeragent-backup-stage-abc123", ".tmpAbC123"] {
+            private_dir(&home.join(stale).join("data"))?;
+            fs::write(home.join(stale).join("config.toml"), "secret state")?;
+        }
+        let archive = root.path().join("snapshot.age");
+        create(&home, &archive, &recipient)?;
+        assert!(!home.join(".layeragent-backup-stage-abc123").exists());
+        assert!(!home.join(".tmpAbC123").exists());
+        let leftovers = |dir: &Path, prefix: &str| -> Result<usize> {
+            Ok(fs::read_dir(dir)?
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().starts_with(prefix))
+                .count())
+        };
+        assert_eq!(leftovers(&home, CREATE_STAGE)?, 0);
+        assert_eq!(leftovers(root.path(), PARTIAL_ARCHIVE)?, 0);
+        // A restore stage left by an interrupted restore is swept by the next one.
+        let stale = root.path().join(format!("{RESTORE_STAGE}old"));
+        private_dir(&stale)?;
+        fs::write(stale.join("config.toml"), "secret state")?;
+        restore(&archive, &key, &root.path().join("restored"))?;
+        assert!(!stale.exists());
+        assert_eq!(leftovers(root.path(), RESTORE_STAGE)?, 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let stage = stage_dir(RESTORE_STAGE, root.path())?;
+            assert_eq!(stage.path().metadata()?.permissions().mode() & 0o777, 0o700);
+        }
+        Ok(())
+    }
+    #[test]
+    fn verify_rejects_what_restore_rejects() -> Result<()> {
+        let (root, _, key, recipient) = fixture()?;
+        let payload = b"not a sqlite database at all, but authenticated";
+        let manifest = Manifest {
+            format: 2,
+            created_ms: 0,
+            schema_version: 1,
+            files: vec![Entry {
+                path: "data/default/tenants/default/state.db".into(),
+                bytes: payload.len() as u64,
+                sha256: hex::encode(Sha256::digest(payload)),
+            }],
+        };
+        let archive = root.path().join("signed.age");
+        let public: x25519::Recipient = recipient
+            .parse()
+            .map_err(|_| anyhow::anyhow!("recipient"))?;
+        let mut encrypted =
+            age::Encryptor::with_recipients(std::iter::once(&public as &dyn age::Recipient))?
+                .wrap_output(File::create(&archive)?)?;
+        let bytes = serde_json::to_vec(&manifest)?;
+        encrypted.write_all(MAGIC)?;
+        encrypted.write_all(&(bytes.len() as u64).to_be_bytes())?;
+        encrypted.write_all(&bytes)?;
+        let mut signed = MAGIC.to_vec();
+        signed.extend_from_slice(&bytes);
+        encrypted.write_all(&SigningKey::from_bytes(&[7; 32]).sign(&signed).to_bytes())?;
+        encrypted.write_all(payload)?;
+        encrypted.finish()?;
+        let destination = root.path().join("restored");
+        assert!(restore(&archive, &key, &destination).is_err());
+        assert!(!destination.exists());
+        assert!(verify(&archive, &key).is_err());
         Ok(())
     }
 }

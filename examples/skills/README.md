@@ -7,7 +7,7 @@ so each one waits in quarantine until you have read and accepted it:
 layeragent skills import examples/skills
 layeragent skills quarantine          # what is waiting
 layeragent skills review cinematic-web
-layeragent skills accept cinematic-web
+layeragent skills accept cinematic-web --hash REVIEWED_SHA256
 layeragent skills reject cinematic-web
 ```
 

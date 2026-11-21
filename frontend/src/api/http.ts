@@ -6,8 +6,8 @@
  * proxy or from the Vite dev server (which proxies `/api` to the daemon).
  *
  * Security rules enforced here:
- *   - the CSRF token lives in this closure only; it is never written to
- *     localStorage/sessionStorage and never appears in a URL;
+ *   - the tab proof is scoped to this origin (including its port) in
+ *     sessionStorage; it never appears in a cookie or URL;
  *   - every mutating request carries the `X-LayerAgent-CSRF` header;
  *   - cookies are sent with `credentials: 'include'`.
  */
@@ -62,8 +62,14 @@ function messageFromBody(body: unknown, fallback: string): string {
 
 export function createHttpClient(baseUrl: string = ''): ApiClient {
   const base = baseUrl.replace(/\/+$/, '');
-  // CSRF token is kept in memory only (never persisted, never in a URL).
-  let csrfToken: string | null = null;
+  // Unlike cookies, sessionStorage is isolated by origin/port and survives refresh.
+  const proofKey = `layeragent:tab-proof:${base}`;
+  let csrfToken: string | null = sessionStorage.getItem(proofKey);
+  const saveProof = (token: string | null) => {
+    csrfToken = token;
+    if (token) sessionStorage.setItem(proofKey, token);
+    else sessionStorage.removeItem(proofKey);
+  };
 
   async function request<T>(
     method: 'GET' | 'POST' | 'PUT' | 'DELETE',
@@ -72,7 +78,7 @@ export function createHttpClient(baseUrl: string = ''): ApiClient {
   ): Promise<T> {
     const headers: Record<string, string> = { Accept: 'application/json' };
     if (options.body !== undefined) headers['Content-Type'] = 'application/json';
-    if (options.mutating && csrfToken) headers[CSRF_HEADER] = csrfToken;
+    if (csrfToken) headers[CSRF_HEADER] = csrfToken;
 
     const response = await fetch(buildUrl(base, path, options.query), {
       method,
@@ -106,18 +112,18 @@ export function createHttpClient(baseUrl: string = ''): ApiClient {
       const data = await request<{ csrf_token?: string }>('POST', '/login', {
         body: { code },
       });
-      csrfToken = typeof data?.csrf_token === 'string' ? data.csrf_token : csrfToken;
+      saveProof(typeof data?.csrf_token === 'string' ? data.csrf_token : csrfToken);
     },
 
     async logout(): Promise<void> {
       await request('POST', '/logout', { body: {}, mutating: true });
-      csrfToken = null;
+      saveProof(null);
     },
 
     async bootstrap(): Promise<Bootstrap> {
       const data = await request<Bootstrap>('GET', '/bootstrap');
       const token = data?.session?.csrf_token;
-      csrfToken = typeof token === 'string' && token !== '' ? token : null;
+      saveProof(typeof token === 'string' && token !== '' ? token : null);
       return data;
     },
 
@@ -129,6 +135,9 @@ export function createHttpClient(baseUrl: string = ''): ApiClient {
       return request<Session[]>('GET', '/sessions', { query: { project } });
     },
 
+    sessionWorkState(id: string) {
+      return request<{state:{revision:number;items:Array<{kind:string;text:string;source_sequences:number[]}>}}>('GET', `/sessions/${encodeURIComponent(id)}/work-state`);
+    },
     sessionEvents(id: string, after?: number): Promise<EventPage> {
       return request<EventPage>('GET', `/sessions/${encodeURIComponent(id)}/events`, {
         query: { after },
@@ -222,40 +231,34 @@ export function createHttpClient(baseUrl: string = ''): ApiClient {
       onEvent: (e: TaskEvent) => void,
       onError?: (e: unknown) => void,
     ): () => void {
-      let source: EventSource | null = null;
-      try {
-        source = new EventSource(buildUrl(base, EVENTS_ENDPOINT, { path }), {
-          withCredentials: true,
-        });
-        source.onmessage = (message: MessageEvent) => {
-          try {
-            onEvent(JSON.parse(message.data) as TaskEvent);
-          } catch (error) {
-            onError?.(error);
-          }
-        };
-        source.onerror = (error: Event) => {
-          // Close the browser-managed reconnect: the application owns the
-          // backoff loop so that the snapshot can be re-fetched on reconnect.
-          try {
-            source?.close();
-          } catch {
-            /* ignore */
-          }
-          source = null;
-          onError?.(error);
-        };
-      } catch (error) {
-        onError?.(error);
-      }
-      return () => {
+      const abort = new AbortController();
+      void (async () => {
         try {
-          source?.close();
-        } catch {
-          /* ignore */
-        }
-        source = null;
-      };
+          const response = await fetch(buildUrl(base, EVENTS_ENDPOINT, { path }), {
+            credentials: 'include', signal: abort.signal,
+            headers: { Accept: 'text/event-stream', [CSRF_HEADER]: csrfToken ?? '' },
+          });
+          if (!response.ok || !response.body) throw new ApiError(response.status, 'Event stream unavailable');
+          const reader = response.body.getReader();
+          const decoder = new TextDecoder();
+          let pending = '';
+          while (!abort.signal.aborted) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            pending += decoder.decode(value, { stream: true });
+            if (pending.length > 4_194_304) throw new Error('Event frame exceeds limit');
+            let end: number;
+            while ((end = pending.indexOf('\n\n')) >= 0) {
+              const frame = pending.slice(0, end);
+              pending = pending.slice(end + 2);
+              const data = frame.split('\n').filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n');
+              if (data) onEvent(JSON.parse(data) as TaskEvent);
+            }
+          }
+          if (!abort.signal.aborted) onError?.(new Error('Event stream closed'));
+        } catch (error) { if (!abort.signal.aborted) onError?.(error); }
+      })();
+      return () => abort.abort();
     },
   };
 }

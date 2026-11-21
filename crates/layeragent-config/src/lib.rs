@@ -18,8 +18,11 @@ pub struct Config {
     pub models: BTreeMap<String, Model>,
     pub policy: Policy,
     pub instructions: String,
+    /// SHA-256 digests of project instruction files explicitly reviewed by the operator.
+    pub project_instruction_hashes: Vec<String>,
     pub skills: Vec<PathBuf>,
     pub tools: BTreeMap<String, CustomTool>,
+    pub code_servers: BTreeMap<String, CodeServer>,
     pub mcp: BTreeMap<String, McpServer>,
     pub channels: BTreeMap<String, Channel>,
     pub access: Vec<Access>,
@@ -45,6 +48,17 @@ pub struct Config {
     /// Who the operator is, so the agent fits what it builds and how it
     /// explains it.
     pub operator: OperatorProfile,
+}
+
+/// Operator-configured, offline language servers. SDK roots are read-only.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CodeServer {
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub read_roots: Vec<PathBuf>,
+    #[serde(default)]
+    pub initialization_options: serde_json::Value,
 }
 
 /// How technical the operator is.
@@ -149,8 +163,10 @@ impl Default for Config {
             models: BTreeMap::new(),
             policy: Policy::default(),
             instructions: String::new(),
+            project_instruction_hashes: vec![],
             skills: vec![],
             tools: BTreeMap::new(),
+            code_servers: BTreeMap::new(),
             mcp: BTreeMap::new(),
             channels: BTreeMap::new(),
             access: vec![],
@@ -215,7 +231,7 @@ impl Default for BrowserConfig {
             executable: None,
             auto_install: true,
             visible: false,
-            allow_domains: vec!["*".into()],
+            allow_domains: vec![],
             no_sandbox: false,
             attach_url: None,
             search_url: None,
@@ -434,8 +450,11 @@ pub struct Limits {
     pub cpu_secs: Option<u64>,
     pub file_size_bytes: Option<u64>,
     pub open_files: Option<u64>,
-    /// Also enforce memory/pids/cpu through a cgroup v2 leaf when the host delegates one.
-    /// Fails the execution if requested and unavailable.
+    /// Enforce `memory_bytes`, `max_pids` and `cpu_percent` as one aggregate
+    /// ceiling over every workload process: a delegated cgroup v2 leaf, or else
+    /// a transient systemd user scope. On by default; executions fail when it is
+    /// requested and unavailable. `false` leaves only per-process rlimits, which
+    /// cannot stop many processes from exhausting host memory together.
     pub cgroup: bool,
     /// CPU quota in percent of one core (cgroup only).
     pub cpu_percent: Option<u32>,
@@ -443,12 +462,14 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            memory_bytes: None,
-            max_pids: None,
+            memory_bytes: Some(4 * 1024 * 1024 * 1024),
+            max_pids: Some(512),
             cpu_secs: Some(120),
             file_size_bytes: Some(256 * 1024 * 1024),
             open_files: Some(256),
-            cgroup: false,
+            // Per-process rlimits alone let a workload's children sum past
+            // memory_bytes and exhaust host memory; require an aggregate ceiling.
+            cgroup: true,
             cpu_percent: None,
         }
     }
@@ -491,6 +512,179 @@ pub struct McpServer {
     pub adapter: Option<String>,
     #[serde(default)]
     pub grant: Option<layeragent_policy::McpGrant>,
+    /// Reviewed external service boundary; never inferred from MCP annotations.
+    #[serde(default)]
+    pub external: Option<ExternalMcp>,
+}
+/// External MCP authority is scoped to a project and principal. HTTP servers
+/// are trusted with the entire account scope of their credential; tool names
+/// do not establish read-only semantics on a remote service.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalMcp {
+    pub scope: layeragent_protocol::Scope,
+    pub workspace: PathBuf,
+    #[serde(default)]
+    pub catalog_sha256: Option<String>,
+    #[serde(default)]
+    pub tools: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub resources: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub prompts: std::collections::BTreeSet<String>,
+    /// Explicit acceptance of the remote service's account-wide authority.
+    #[serde(default)]
+    pub trust_remote_account: bool,
+    /// Local servers receive a read-only workspace unless explicitly granted.
+    #[serde(default)]
+    pub write: bool,
+    /// Credential references only. No values are serialized into configuration.
+    #[serde(default)]
+    pub key_env: Option<String>,
+    #[serde(default)]
+    pub oauth: Option<McpOAuth>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct McpOAuth {
+    /// Operator-pinned authorization issuer; required for preregistered clients.
+    pub issuer: Option<String>,
+    pub client_id: Option<String>,
+    pub client_secret_env: Option<String>,
+    pub client_metadata_url: Option<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub redirect_port: u16,
+}
+impl McpServer {
+    pub fn validate_external(&self) -> Result<()> {
+        let external = self
+            .external
+            .as_ref()
+            .context("external MCP scope required")?;
+        ensure!(
+            self.grant.is_none(),
+            "external MCP cannot use a project-files grant"
+        );
+        layeragent_protocol::validate_name(&external.scope.tenant)?;
+        layeragent_protocol::validate_name(&external.scope.principal)?;
+        ensure!(
+            external.workspace.is_absolute() && external.workspace.parent().is_some(),
+            "MCP requires an absolute project workspace"
+        );
+        ensure!(
+            ![
+                "/home", "/etc", "/usr", "/var", "/tmp", "/run", "/proc", "/sys", "/dev"
+            ]
+            .iter()
+            .any(|p| external.workspace == std::path::Path::new(p)),
+            "grant a project, not a system root"
+        );
+        if let Some(hash) = &external.catalog_sha256 {
+            ensure!(
+                hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit()),
+                "invalid MCP catalog hash"
+            );
+        }
+        if let Some(key) = &external.key_env {
+            ensure!(
+                key.as_bytes()
+                    .first()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+                    && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'),
+                "MCP requires a credential environment variable name"
+            );
+        }
+        if let Some(oauth) = &external.oauth {
+            ensure!(
+                self.url.is_some() && external.key_env.is_none(),
+                "MCP OAuth requires HTTP and cannot coexist with key_env"
+            );
+            ensure!(
+                oauth.client_secret_env.is_none() || oauth.client_id.is_some(),
+                "OAuth client secret requires a registered client ID"
+            );
+            ensure!(
+                oauth.client_id.is_none() || oauth.client_metadata_url.is_none(),
+                "choose registered client ID or metadata URL"
+            );
+            ensure!(
+                oauth.scopes.len() <= 64
+                    && oauth.scopes.iter().all(|s| !s.is_empty()
+                        && s.len() <= 256
+                        && s.bytes()
+                            .all(|c| (0x21..=0x7e).contains(&c) && c != b'"' && c != b'\\')),
+                "invalid OAuth scopes"
+            );
+            if let Some(env) = &oauth.client_secret_env {
+                ensure!(
+                    !env.is_empty()
+                        && env.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                        && !env.as_bytes()[0].is_ascii_digit(),
+                    "invalid OAuth credential reference"
+                );
+            }
+        }
+        match self.adapter.as_deref() {
+            Some("trusted-http") => {
+                ensure!(
+                    self.command.is_none() && self.url.is_some(),
+                    "HTTP MCP requires only a URL"
+                );
+                normalized_mcp_url(self.url.as_deref().unwrap_or_default())?;
+                ensure!(
+                    external.trust_remote_account,
+                    "accept the remote account boundary explicitly"
+                );
+                ensure!(!external.write, "write is a local stdio permission");
+            }
+            Some("confined-stdio") => {
+                ensure!(
+                    self.url.is_none()
+                        && self
+                            .command
+                            .as_ref()
+                            .is_some_and(|c| !c.is_empty() && c.iter().all(|a| !a.contains('\0'))),
+                    "stdio MCP requires a nonempty command only"
+                );
+                ensure!(
+                    external.key_env.is_none() && !external.trust_remote_account,
+                    "offline stdio servers do not receive remote credentials"
+                );
+            }
+            _ => anyhow::bail!("unsupported external MCP adapter"),
+        }
+        Ok(())
+    }
+}
+/// Checks an HTTP MCP endpoint and returns its normalized form. The stored
+/// URL must already be normalized, so the address shown and stored is the one
+/// contacted: no control characters or whitespace, a valid port, HTTPS or an
+/// explicit loopback port, and no credentials, query or fragment.
+pub fn normalized_mcp_url(raw: &str) -> Result<String> {
+    ensure!(
+        !raw.is_empty() && !raw.chars().any(|c| c.is_control() || c.is_whitespace()),
+        "MCP URL must not contain control characters or whitespace"
+    );
+    let url = url::Url::parse(raw).map_err(|e| anyhow::anyhow!("invalid MCP URL: {e}"))?;
+    let loopback = url.scheme() == "http"
+        && url.host() == Some(url::Host::Ipv4(std::net::Ipv4Addr::LOCALHOST))
+        && url.port().is_some();
+    ensure!(
+        ((url.scheme() == "https" && url.host().is_some()) || loopback)
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "MCP requires HTTPS or explicit loopback, without credentials, query or fragment"
+    );
+    let normalized = url.to_string();
+    ensure!(
+        normalized == raw || normalized == format!("{raw}/"),
+        "MCP URL is not in normalized form; use {normalized}"
+    );
+    Ok(normalized)
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct Channel {
@@ -531,12 +725,15 @@ pub struct Access {
 #[serde(default, deny_unknown_fields)]
 pub struct Gateway {
     pub bind: String,
+    /// Explicit operator consent for network exposure; deploy behind TLS.
+    pub allow_remote: bool,
     pub token_env: String,
 }
 impl Default for Gateway {
     fn default() -> Self {
         Self {
             bind: "127.0.0.1:9473".into(),
+            allow_remote: false,
             token_env: "LAYERAGENT_TOKEN".into(),
         }
     }
@@ -618,6 +815,21 @@ impl Config {
                 }
             }
         }
+        for server in self.mcp.values() {
+            if let Some(name) = server.external.as_ref().and_then(|e| e.key_env.as_deref()) {
+                register_env(name);
+            }
+        }
+        for server in self.mcp.values() {
+            if let Some(env) = server
+                .external
+                .as_ref()
+                .and_then(|e| e.oauth.as_ref())
+                .and_then(|o| o.client_secret_env.as_deref())
+            {
+                register_env(env);
+            }
+        }
         for access in &self.access {
             register_env(&access.token_env);
         }
@@ -638,13 +850,12 @@ impl Config {
         if base.exists() {
             merge(
                 &mut value,
-                toml::from_str(&std::fs::read_to_string(&base).context("reading config")?)
-                    .context("invalid config TOML")?,
+                toml::from_str(&config_text(&base)?).context("invalid config TOML")?,
             );
         }
         let path = home.join("profiles").join(format!("{profile}.toml"));
         if path.exists() {
-            merge(&mut value, toml::from_str(&std::fs::read_to_string(path)?)?);
+            merge(&mut value, toml::from_str(&config_text(&path)?)?);
         }
         let config: Self = value.try_into().context("invalid configuration fields")?;
         config.validate()?;
@@ -652,6 +863,15 @@ impl Config {
     }
     pub fn validate(&self) -> Result<()> {
         self.operator.validate()?;
+        let bind: std::net::SocketAddr = self
+            .gateway
+            .bind
+            .parse()
+            .context("gateway.bind must be an IP socket address")?;
+        ensure!(
+            bind.ip().is_loopback() || self.gateway.allow_remote,
+            "remote gateway requires explicit gateway.allow_remote and a TLS termination proxy"
+        );
         if let Some(cap) = self.max_cost_usd {
             ensure!(
                 cap.is_finite() && cap > 0.0,
@@ -843,6 +1063,10 @@ impl Config {
             );
         }
         for a in &self.access {
+            ensure!(
+                a.platform.is_none() || a.sender_id.as_ref().is_some_and(|s| !s.trim().is_empty()),
+                "platform access requires nonempty sender_id"
+            );
             validate_name(&a.tenant)?;
             validate_name(&a.principal)?;
             ensure!(
@@ -900,6 +1124,20 @@ impl Config {
         }
         for (name, server) in &self.mcp {
             validate_name(name)?;
+            if server.external.is_some() {
+                server.validate_external()?;
+                if server.enabled {
+                    ensure!(
+                        server
+                            .external
+                            .as_ref()
+                            .and_then(|e| e.catalog_sha256.as_ref())
+                            .is_some(),
+                        "MCP catalog must be reviewed before enabling"
+                    );
+                }
+                continue;
+            }
             if server.enabled {
                 ensure!(
                     server.adapter.as_deref() == Some("project-files"),
@@ -919,6 +1157,30 @@ impl Config {
         for (name, t) in &self.tools {
             validate_name(name)?;
             ensure!(!t.command.is_empty(), "custom tool requires command");
+        }
+        Ok(())
+    }
+    pub fn validate_runtime_secrets(&self) -> Result<()> {
+        for channel in self.channels.values().filter(|c| c.mode == "webhook") {
+            let secret = channel
+                .secret_env
+                .as_ref()
+                .and_then(|e| std::env::var(e).ok())
+                .context("configured webhook requires a secret")?;
+            ensure!(
+                secret.trim().len() >= 16,
+                "webhook secret must be at least 16 bytes"
+            );
+        }
+        for key in
+            std::iter::once(&self.gateway.token_env).chain(self.access.iter().map(|a| &a.token_env))
+        {
+            if let Ok(token) = std::env::var(key) {
+                ensure!(
+                    token.trim().len() >= 32,
+                    "HTTP bearer token must be at least 32 bytes"
+                );
+            }
         }
         Ok(())
     }
@@ -954,6 +1216,7 @@ pub fn default_home() -> PathBuf {
 }
 pub fn is_secret_path_component(name: &str) -> bool {
     name.starts_with(".env")
+        || name.starts_with(".layeragent-quarantine-")
         || [
             ".layeragent",
             ".ssh",
@@ -967,11 +1230,95 @@ pub fn is_secret_path_component(name: &str) -> bool {
         ]
         .contains(&name)
 }
+/// Configurations contain authority, so other users must not be able to modify them.
+fn config_text(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    ensure!(metadata.is_file(), "configuration must be a regular file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        ensure!(
+            metadata.uid() == unsafe { libc::geteuid() } && metadata.nlink() == 1,
+            "configuration must be owned by the operator without hardlink aliases"
+        );
+        // Any account could have changed a world-writable configuration's
+        // authority: refuse rather than adopt it. Group access is usually the
+        // operator's own private group (umask 002), and read access is only a
+        // disclosure risk, so both are revoked with a warning.
+        ensure!(
+            metadata.mode() & 0o002 == 0,
+            "configuration {} is writable by every user (mode {:o}); another account may have changed it. Inspect it, then run chmod 600 on it",
+            path.display(),
+            metadata.mode() & 0o777
+        );
+        if metadata.mode() & 0o077 != 0 {
+            eprintln!(
+                "warning: configuration {} was accessible to other users (mode {:o}); permissions reset to 600",
+                path.display(),
+                metadata.mode() & 0o777
+            );
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    let mut text = String::new();
+    file.take(1024 * 1024 + 1).read_to_string(&mut text)?;
+    ensure!(text.len() <= 1024 * 1024, "configuration exceeds 1 MiB");
+    Ok(text)
+}
+
+/// Atomically replace an operator configuration with private permissions.
+pub fn write_private_config(path: &Path, contents: &str) -> Result<()> {
+    use std::io::Write;
+    let parent = path.parent().context("configuration parent required")?;
+    private_dir(parent)?;
+    ensure!(!path.is_symlink(), "configuration symlink refused");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let temporary = parent.join(format!(".config-{}.tmp", layeragent_protocol::new_id()));
+    let result = (|| -> Result<()> {
+        let mut file = options.open(&temporary)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(temporary);
+    }
+    result
+}
+
 pub fn private_dir(path: &Path) -> Result<()> {
+    for ancestor in path.ancestors() {
+        if let Ok(metadata) = std::fs::symlink_metadata(ancestor) {
+            ensure!(
+                !metadata.file_type().is_symlink(),
+                "private directory has a symlink ancestor"
+            );
+        }
+    }
     std::fs::create_dir_all(path)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        ensure!(
+            std::fs::metadata(path)?.uid() == unsafe { libc::geteuid() },
+            "private directory is owned by another user"
+        );
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
@@ -980,6 +1327,20 @@ pub fn private_dir(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn memory_limits_are_aggregate_by_default_and_opt_out_is_explicit() -> Result<()> {
+        let limits = Limits::default();
+        assert!(
+            limits.cgroup,
+            "per-process memory limits alone allow host OOM"
+        );
+        assert!(limits.memory_bytes.is_some() && limits.max_pids.is_some());
+        let omitted: Limits = toml::from_str("memory_bytes = 1073741824\n")?;
+        assert!(omitted.cgroup);
+        let opted_out: Limits = toml::from_str("cgroup = false\n")?;
+        assert!(!opted_out.cgroup);
+        Ok(())
+    }
     #[test]
     fn outbound_policy_and_owner_identity_are_enforced() -> Result<()> {
         let mut config = Config::default();
@@ -1205,6 +1566,58 @@ publish = "static hosting"
         assert!(!c.policy.network);
         std::fs::write(d.path().join("config.toml"), "unknown_key=true")?;
         assert!(Config::load(d.path(), "dev").is_err());
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_configuration_others_could_write_is_refused() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir()?;
+        let path = d.path().join("config.toml");
+        std::fs::write(&path, "max_rounds = 8\n")?;
+        for mode in [0o666, 0o602] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
+            let refused = Config::load(d.path(), "default").expect_err("must be refused");
+            assert!(refused.to_string().contains("writable"), "{refused}");
+            assert_eq!(path.metadata()?.permissions().mode() & 0o777, mode);
+        }
+        for mode in [0o644, 0o664] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
+            assert_eq!(Config::load(d.path(), "default")?.max_rounds, 8);
+            assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o600);
+        }
+        Ok(())
+    }
+    #[test]
+    fn mcp_urls_are_stored_as_contacted() -> Result<()> {
+        for good in [
+            "https://mcp.example.test/mcp",
+            "https://mcp.example.test",
+            "http://127.0.0.1:8080/mcp",
+        ] {
+            assert!(normalized_mcp_url(good).is_ok(), "{good}");
+        }
+        assert_eq!(
+            normalized_mcp_url("https://mcp.example.test")?,
+            "https://mcp.example.test/"
+        );
+        for bad in [
+            "https://mcp.example.test/mcp\r\nHost: evil",
+            "https://mcp.example.test/m cp",
+            "https://mcp.example.test:99999/mcp",
+            "https://mcp.example.test:443/mcp",
+            "https://MCP.example.test/mcp",
+            "https://user@mcp.example.test/mcp",
+            "https://mcp.example.test/mcp?x=1",
+            "https://mcp.example.test/mcp#f",
+            "http://mcp.example.test/mcp",
+            "http://127.0.0.1/mcp",
+            "http://localhost:8080/mcp",
+            "https://mcp.example.test/a/../mcp",
+            "",
+        ] {
+            assert!(normalized_mcp_url(bad).is_err(), "accepted {bad:?}");
+        }
         Ok(())
     }
 }

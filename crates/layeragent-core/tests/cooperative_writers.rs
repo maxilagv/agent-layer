@@ -462,18 +462,23 @@ async fn run_writers(conflict: bool, handoff: bool) -> Result<Outcome> {
     let ids = Arc::new(Mutex::new(BTreeMap::new()));
     let log = Arc::new(Mutex::new(Vec::new()));
     let sandbox = Arc::new(FileSandbox::default());
-    let engine = Engine::with_components(
-        home.path().into(),
-        "default".into(),
-        config(),
-        Arc::new(WriterModel {
-            ids: ids.clone(),
-            log: log.clone(),
-            conflict: conflict.then(|| project.clone()),
-            handoff,
-        }),
-        sandbox.clone(),
-    )?;
+    let engine = {
+        let helper =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/layeragent");
+        layeragent_tools::git::configure_helper(helper)?;
+        Engine::with_components(
+            home.path().into(),
+            "default".into(),
+            config(),
+            Arc::new(WriterModel {
+                ids: ids.clone(),
+                log: log.clone(),
+                conflict: conflict.then(|| project.clone()),
+                handoff,
+            }),
+            sandbox.clone(),
+        )
+    }?;
     let scope = Scope::local();
     let store = engine.store(&scope).await?;
     let mut options = CooperativeOptions {

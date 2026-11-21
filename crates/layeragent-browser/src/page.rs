@@ -19,6 +19,11 @@ use tokio::sync::Notify;
 const NETWORK_LOG: usize = 500;
 const CONSOLE_LOG: usize = 200;
 const TEXT_LIMIT: usize = 20_000;
+/// Page-controlled snapshot fields other than the body text.
+const TITLE_LIMIT: usize = 300;
+const URL_LIMIT: usize = 2_048;
+const FIELD_LIMIT: usize = 100;
+const ELEMENT_LIMIT: usize = 150;
 const EVAL_LIMIT: usize = 20_000;
 const MAX_SHOT_HEIGHT: u64 = 16_000;
 
@@ -27,20 +32,20 @@ const SNAPSHOT_JS: &str = r#"(() => {
   const visible = el => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
     return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
   const sel = 'a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=checkbox],[role=tab],[onclick],[contenteditable=""],[contenteditable=true]';
-  document.querySelectorAll('[data-la-id]').forEach(e => e.removeAttribute('data-la-id'));
+  globalThis.__layeragentTargets = new Map();
   const all = document.querySelectorAll(sel); const out = []; let n = 0;
   for (const el of all) {
     if (out.length >= LIMIT) break;
     if (!visible(el)) continue;
-    const id = ++n; el.setAttribute('data-la-id', String(id));
+    const id = ++n; globalThis.__layeragentTargets.set(id, el);
     const secret = el.type === 'password';
     const label = (el.getAttribute('aria-label') || el.innerText || el.placeholder || el.title || el.alt || '').trim().replace(/\s+/g, ' ').slice(0, 100);
     out.push({ id, tag: el.tagName.toLowerCase(), type: el.type || undefined, role: el.getAttribute('role') || undefined,
-      text: label, href: el.href || undefined, name: el.name || undefined,
+      text: label, href: el.href ? String(el.href).slice(0, 2048) : undefined, name: el.name ? String(el.name).slice(0, 100) : undefined,
       value: secret ? undefined : (el.value ? String(el.value).slice(0, 100) : undefined),
       checked: typeof el.checked === 'boolean' ? el.checked : undefined, disabled: el.disabled || undefined });
   }
-  return JSON.stringify({ url: location.href, title: document.title,
+  return JSON.stringify({ url: String(location.href).slice(0, 2048), title: String(document.title).slice(0, 300),
     text: (document.body ? document.body.innerText : '').slice(0, TEXT_LIMIT),
     elements: out, more_elements: all.length > LIMIT });
 })()"#;
@@ -83,6 +88,7 @@ const GENERIC_JS: &str = r#"(() => {
 
 #[derive(Default)]
 struct State {
+    targets: Mutex<std::collections::BTreeMap<u64, u64>>,
     network: Mutex<VecDeque<Value>>,
     console: Mutex<VecDeque<Value>>,
     loading: AtomicBool,
@@ -116,6 +122,42 @@ fn clip(text: &str, max: usize) -> String {
         end -= 1;
     }
     format!("{}…[truncated]", &text[..end])
+}
+
+/// Clips every page-controlled snapshot string on char boundaries. The page can
+/// replace the built-ins the snapshot script uses, so its own limits are advisory.
+fn bound_snapshot(snapshot: &mut Value) -> Result<()> {
+    let clip_field = |value: &mut Value, max: usize| {
+        if let Some(text) = value.as_str()
+            && text.len() > max
+        {
+            *value = json!(clip(text, max));
+        }
+    };
+    clip_field(&mut snapshot["text"], TEXT_LIMIT);
+    clip_field(&mut snapshot["title"], TITLE_LIMIT);
+    clip_field(&mut snapshot["url"], URL_LIMIT);
+    let elements = snapshot["elements"]
+        .as_array_mut()
+        .context("invalid snapshot elements")?;
+    if elements.len() > ELEMENT_LIMIT {
+        elements.truncate(ELEMENT_LIMIT);
+        snapshot["more_elements"] = json!(true);
+    }
+    for element in snapshot["elements"].as_array_mut().into_iter().flatten() {
+        let Some(fields) = element.as_object_mut() else {
+            continue;
+        };
+        for (key, value) in fields.iter_mut() {
+            let max = match key.as_str() {
+                "href" => URL_LIMIT,
+                "id" | "checked" | "disabled" | "backend_node_id" => continue,
+                _ => FIELD_LIMIT,
+            };
+            clip_field(value, max);
+        }
+    }
+    Ok(())
 }
 
 /// Only web pages are reachable by the agent; local files and browser internals are not.
@@ -172,13 +214,12 @@ impl Page {
         cdp.call("Target.setDiscoverTargets", json!({"discover":true}), None)
             .await?;
         // Nothing the page triggers may write to disk.
-        let _ = cdp
-            .call(
-                "Browser.setDownloadBehavior",
-                json!({"behavior":"deny"}),
-                None,
-            )
-            .await;
+        cdp.call(
+            "Browser.setDownloadBehavior",
+            json!({"behavior":"deny"}),
+            None,
+        )
+        .await?;
         let watcher = {
             let (cdp, state, session, target) = (
                 cdp.clone(),
@@ -220,12 +261,15 @@ impl Page {
     }
 
     async fn eval(&self, expression: &str) -> Result<Value> {
-        let reply = self
-            .call(
-                "Runtime.evaluate",
-                json!({"expression":expression,"returnByValue":true,"awaitPromise":true,"timeout":10000}),
-            )
-            .await?;
+        self.evaluate_world(expression, true).await
+    }
+
+    async fn evaluate_world(&self, expression: &str, isolated: bool) -> Result<Value> {
+        let mut params = json!({"expression":expression,"returnByValue":true,"awaitPromise":true,"timeout":10000});
+        if isolated {
+            params["contextId"] = self.isolated_context().await?.into();
+        }
+        let reply = self.call("Runtime.evaluate", params).await?;
         if let Some(exception) = reply.get("exceptionDetails") {
             bail!(
                 "page script failed: {}",
@@ -236,6 +280,17 @@ impl Page {
             );
         }
         Ok(reply["result"]["value"].clone())
+    }
+
+    async fn isolated_context(&self) -> Result<u64> {
+        let tree = self.call("Page.getFrameTree", json!({})).await?;
+        let frame = tree["frameTree"]["frame"]["id"]
+            .as_str()
+            .context("missing main frame")?;
+        let world = self.call("Page.createIsolatedWorld", json!({"frameId":frame,"worldName":"layeragent-internal","grantUniveralAccess":false})).await?;
+        world["executionContextId"]
+            .as_u64()
+            .context("missing isolated context")
     }
 
     /// Waits for the page to stop loading after something may have started a navigation.
@@ -263,23 +318,90 @@ impl Page {
 
     /// Page text plus numbered interactive elements the other tools can act on.
     pub async fn snapshot(&self) -> Result<Value> {
+        let before = self.call("Page.getFrameTree", json!({})).await?;
+        let context = self.isolated_context().await?;
         let raw = self.eval(SNAPSHOT_JS).await?;
         let mut snapshot: Value = serde_json::from_str(raw.as_str().context("empty snapshot")?)?;
-        snapshot["text"] = json!(clip(snapshot["text"].as_str().unwrap_or(""), TEXT_LIMIT));
+        ensure!(snapshot.is_object(), "invalid browser snapshot");
+        let tree = self.call("Page.getFrameTree", json!({})).await?;
+        ensure!(
+            before["frameTree"]["frame"]["loaderId"] == tree["frameTree"]["frame"]["loaderId"],
+            "page navigated during snapshot"
+        );
+        snapshot["url"] = tree["frameTree"]["frame"]["url"]
+            .as_str()
+            .context("missing frame URL")?
+            .into();
+        snapshot["frame_id"] = tree["frameTree"]["frame"]["id"].clone();
+        snapshot["loader_id"] = tree["frameTree"]["frame"]["loaderId"].clone();
+        bound_snapshot(&mut snapshot)?;
+        let elements = snapshot["elements"]
+            .as_array_mut()
+            .context("invalid snapshot elements")?;
+        let mut targets = std::collections::BTreeMap::new();
+        for element in elements {
+            let id = element["id"].as_u64().context("invalid element id")?;
+            // Resolve the exact isolated-world reference that supplied this label.
+            // DOM attributes are page-writable and cannot bind approval identity.
+            let reference = self
+                .call(
+                    "Runtime.evaluate",
+                    json!({"contextId":context,"expression":format!("globalThis.__layeragentTargets.get({id})"),"returnByValue":false,"timeout":10000}),
+                )
+                .await?;
+            let object = reference["result"]["objectId"]
+                .as_str()
+                .context("target disappeared")?;
+            let node = self
+                .call("DOM.describeNode", json!({"objectId":object}))
+                .await;
+            let _ = self
+                .call("Runtime.releaseObject", json!({"objectId":object}))
+                .await;
+            let node = node?;
+            let backend = node["node"]["backendNodeId"]
+                .as_u64()
+                .context("missing backend node")?;
+            element["backend_node_id"] = backend.into();
+            targets.insert(id, backend);
+        }
+        *self
+            .state
+            .targets
+            .lock()
+            .map_err(|_| anyhow::anyhow!("target registry unavailable"))? = targets;
         snapshot["untrusted_web_content"] = json!(true);
         Ok(snapshot)
     }
 
     async fn locate(&self, id: u64) -> Result<(f64, f64)> {
-        let reply = self
-            .eval(&format!(
-                "(()=>{{const el=document.querySelector('[data-la-id=\"{id}\"]');if(!el)return null;el.scrollIntoView({{block:'center',inline:'center'}});const r=el.getBoundingClientRect();return {{x:r.left+r.width/2,y:r.top+r.height/2}};}})()"
-            ))
+        let backend = self.target(id)?;
+        self.call(
+            "DOM.scrollIntoViewIfNeeded",
+            json!({"backendNodeId":backend}),
+        )
+        .await?;
+        let model = self
+            .call("DOM.getBoxModel", json!({"backendNodeId":backend}))
             .await?;
-        let x = reply["x"]
-            .as_f64()
-            .context("element not found; take a new snapshot")?;
-        Ok((x, reply["y"].as_f64().unwrap_or(0.0)))
+        let quad = model["model"]["content"]
+            .as_array()
+            .context("target is not visible")?;
+        ensure!(quad.len() == 8, "invalid target bounds");
+        Ok((
+            (quad[0].as_f64().context("x")? + quad[4].as_f64().context("x")?) / 2.0,
+            (quad[1].as_f64().context("y")? + quad[5].as_f64().context("y")?) / 2.0,
+        ))
+    }
+
+    fn target(&self, id: u64) -> Result<u64> {
+        self.state
+            .targets
+            .lock()
+            .map_err(|_| anyhow::anyhow!("target registry unavailable"))?
+            .get(&id)
+            .copied()
+            .context("target disappeared; take a new snapshot")
     }
 
     pub async fn click(&self, id: u64) -> Result<Value> {
@@ -298,10 +420,11 @@ impl Page {
 
     pub async fn type_text(&self, id: u64, text: &str, submit: bool) -> Result<Value> {
         self.locate(id).await?;
-        self.eval(&format!(
-            "(()=>{{const el=document.querySelector('[data-la-id=\"{id}\"]');el.focus();if(el.select)el.select();return true;}})()"
-        ))
-        .await?;
+        self.call("DOM.focus", json!({"backendNodeId":self.target(id)?}))
+            .await?;
+        // Select the field through real input, not page-overridable JS methods.
+        self.call("Input.dispatchKeyEvent", json!({"type":"keyDown","key":"a","code":"KeyA","windowsVirtualKeyCode":65,"modifiers":2})).await?;
+        self.call("Input.dispatchKeyEvent", json!({"type":"keyUp","key":"a","code":"KeyA","windowsVirtualKeyCode":65,"modifiers":2})).await?;
         // insertText replaces the selection, so existing field content is overwritten.
         self.call("Input.insertText", json!({"text":text})).await?;
         if submit {
@@ -395,7 +518,7 @@ impl Page {
     }
 
     pub async fn evaluate(&self, expression: &str) -> Result<Value> {
-        let value = self.eval(expression).await?;
+        let value = self.evaluate_world(expression, false).await?;
         let text = serde_json::to_string(&value)?;
         Ok(json!({"result": clip(&text, EVAL_LIMIT), "untrusted_web_content": true}))
     }
@@ -550,7 +673,7 @@ async fn handle_page_event(cdp: &Cdp, state: &State, session: &str, method: &str
         "Log.entryAdded" => push(
             &state.console,
             CONSOLE_LOG,
-            json!({"level":p["entry"]["level"],"text":clip(p["entry"]["text"].as_str().unwrap_or(""), 500),"url":p["entry"]["url"]}),
+            json!({"level":p["entry"]["level"],"text":clip(p["entry"]["text"].as_str().unwrap_or(""), 500),"url":clip(p["entry"]["url"].as_str().unwrap_or(""), 300)}),
         ),
         _ => {}
     }
@@ -618,6 +741,35 @@ mod tests {
         ] {
             assert!(check_url(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn snapshot_title_href_and_fields_are_clipped() -> Result<()> {
+        let huge = "é".repeat(2_500_000);
+        let mut elements = vec![
+            json!({"id":1,"tag":huge,"href":format!("https://e.example/{huge}"),"text":huge,"name":huge,"value":huge,"checked":true}),
+        ];
+        elements.extend((2..400).map(|id| json!({"id":id,"tag":"a"})));
+        let mut snapshot = json!({"url":format!("https://e.example/{huge}"),"title":huge,"text":huge,"elements":elements,"more_elements":false});
+        bound_snapshot(&mut snapshot)?;
+        assert!(serde_json::to_vec(&snapshot)?.len() < 100_000);
+        assert!(snapshot["title"].as_str().unwrap_or_default().len() <= TITLE_LIMIT + 16);
+        assert!(snapshot["url"].as_str().unwrap_or_default().len() <= URL_LIMIT + 16);
+        let first = &snapshot["elements"][0];
+        assert!(first["href"].as_str().unwrap_or_default().len() <= URL_LIMIT + 16);
+        assert!(
+            first["name"]
+                .as_str()
+                .unwrap_or_default()
+                .ends_with("[truncated]")
+        );
+        assert_eq!(first["checked"], true);
+        assert_eq!(
+            snapshot["elements"].as_array().map(Vec::len),
+            Some(ELEMENT_LIMIT)
+        );
+        assert_eq!(snapshot["more_elements"], true);
+        Ok(())
     }
 
     #[test]

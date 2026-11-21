@@ -349,7 +349,9 @@ impl AgentControl for EngineAgents {
         );
         let id = new_id();
         let workspace = if isolation == "worktree" {
-            let dest = self.engine.state_home.join("agents").join(&id);
+            let area = self.engine.state_home.join("agents");
+            layeragent_config::private_dir(&area)?;
+            let dest = area.join(&id);
             layeragent_tools::git::worktree_add(ctx.workspace, &dest).await?;
             dest
         } else {
@@ -610,9 +612,15 @@ impl ChildJob {
                     Some(ctl.clone()),
                     None,
                 );
+                tokio::pin!(run);
                 let outcome = tokio::select! {
-                    r = run => r,
-                    _ = tokio::time::sleep(timeout) => { cancel.cancel(); Err(anyhow::anyhow!("child agent timed out")) }
+                    r = &mut run => r,
+                    _ = tokio::time::sleep(timeout) => {
+                        cancel.cancel();
+                        // Give run_inner its cleanup path; Drop remains the backstop.
+                        let _ = tokio::time::timeout(REAP_DEADLINE, &mut run).await;
+                        Err(anyhow::anyhow!("child agent timed out"))
+                    }
                 };
                 match outcome {
                     Ok(r) => (
@@ -630,7 +638,7 @@ impl ChildJob {
         };
         let mut result = json!({"text": text.as_deref().map(clip_text), "error": error});
         if let Some(repo) = &worktree_of {
-            match layeragent_tools::git::worktree_patch(&workspace).await {
+            match layeragent_tools::git::worktree_patch(repo, &workspace).await {
                 Ok(patch) if !patch.is_empty() => {
                     let artifact = store
                         .put_artifact(&scope.principal, patch.clone().into_bytes())

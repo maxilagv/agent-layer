@@ -16,12 +16,17 @@ pub fn start(engine: Arc<Engine>) {
                 break;
             }
             let config = engine.config().await;
-            let wanted = config
-                .channels
-                .iter()
-                .filter(|(_, c)| c.mode == "native")
-                .map(|(n, c)| (n.clone(), serde_json::to_string(c).unwrap_or_default()))
-                .collect::<HashMap<_, _>>();
+            let mut wanted = HashMap::new();
+            for (name, channel) in &config.channels {
+                if channel.mode == "native"
+                    && engine.require_connection("channel", name).await.is_ok()
+                {
+                    wanted.insert(
+                        name.clone(),
+                        serde_json::to_string(channel).unwrap_or_default(),
+                    );
+                }
+            }
             running.retain(|name, (revision, token)| {
                 if wanted.get(name) != Some(revision) {
                     token.cancel();
@@ -68,6 +73,7 @@ pub fn start(engine: Arc<Engine>) {
 }
 
 pub async fn enqueue(engine: &Engine, name: &str, event: PlatformEvent) -> Result<bool> {
+    engine.require_connection("channel", name).await?;
     if event.is_bot || event.text.trim().is_empty() {
         return Ok(false);
     }
@@ -142,7 +148,7 @@ async fn telegram(
             "Telegram HTTP {}",
             response.status().as_u16()
         );
-        let body: Value = response.json().await?;
+        let body: Value = response.json().await.map_err(reqwest::Error::without_url)?;
         anyhow::ensure!(body["ok"] == true, "Telegram rejected getUpdates");
         for update in body["result"].as_array().into_iter().flatten() {
             for event in normalize("telegram", update)? {
@@ -311,7 +317,8 @@ async fn discord_gateway(
             .get("https://discord.com/api/v10/gateway/bot")
             .header("authorization", format!("Bot {token}"))
             .send()
-            .await?
+            .await
+            .map_err(reqwest::Error::without_url)?
             .error_for_status()?
             .json()
             .await?;

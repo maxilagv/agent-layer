@@ -1,0 +1,1 @@
+{"private": true, "name": "layeragent-language-tools", "version": "1.0.0", "dependencies": {"typescript-language-server": "6.1.0", "typescript": "6.0.2", "pyright": "1.1.414"}}

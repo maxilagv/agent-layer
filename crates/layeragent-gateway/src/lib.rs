@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use anyhow::{Context, Result};
 use axum::{
     Json, Router,
@@ -30,6 +31,8 @@ mod channels;
 mod connections;
 pub mod mcp;
 mod remote_view;
+mod serve;
+pub use serve::{ConnectionLimits, serve_bounded};
 mod tasks;
 mod teams;
 
@@ -42,6 +45,7 @@ pub struct ApiState {
     ipc_token: Option<Arc<str>>,
     admission: admission::Admission,
     ingress: Arc<tokio::sync::Semaphore>,
+    webhook_ingress: Arc<tokio::sync::Semaphore>,
     jobs: Arc<Mutex<HashMap<String, (Scope, CancellationToken)>>>,
 }
 impl ApiState {
@@ -52,6 +56,7 @@ impl ApiState {
             ipc_token: None,
             admission: admission::Admission::default(),
             ingress: Arc::new(tokio::sync::Semaphore::new(128)),
+            webhook_ingress: Arc::new(tokio::sync::Semaphore::new(8)),
             jobs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -194,6 +199,10 @@ pub fn router(state: ApiState) -> Router {
         .route("/v1/sessions/{id}/turns", post(run))
         .route("/v1/sessions/{id}/history", get(session_history))
         .route("/v1/sessions/{id}/context", get(session_context))
+        .route(
+            "/v1/sessions/{id}/work-state",
+            get(session_work_state).post(update_session_work_state),
+        )
         .route("/v1/sessions/{id}/compact", post(session_compact))
         .route(
             "/v1/sessions/{id}/preferences",
@@ -218,6 +227,10 @@ pub fn router(state: ApiState) -> Router {
         .route("/v1/tasks/{id}/metrics", get(tasks::metrics))
         .route("/v1/tasks/{id}/team", get(teams::snapshot))
         .route("/v1/tasks/{id}/team/export", get(teams::export))
+        .route(
+            "/v1/tasks/{id}/team/godeye",
+            get(teams::godeye).post(teams::godeye_command),
+        )
         .route(
             "/v1/tasks/{id}/team/messages",
             get(teams::messages).post(teams::message),
@@ -247,6 +260,10 @@ pub fn router(state: ApiState) -> Router {
         )
         .route("/v1/shutdown", post(shutdown))
         .route("/v1/models", get(models))
+        .route(
+            "/v1/sessions/{id}/model",
+            get(session_model).post(set_session_model),
+        )
         .route("/v1/inbox", get(inbox_status))
         .route("/v1/memory/search", post(search))
         .route("/v1/schema", get(schema))
@@ -261,13 +278,37 @@ pub fn router(state: ApiState) -> Router {
         .with_state(state)
 }
 async fn ingress(State(state): State<ApiState>, request: Request, next: Next) -> Response {
-    let permit = match state.ingress.clone().try_acquire_owned() {
+    let is_webhook = request.uri().path().starts_with("/webhooks/");
+    if is_webhook {
+        let name = request.uri().path().trim_start_matches("/webhooks/");
+        if !state.engine.config().await.channels.contains_key(name) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+    }
+    let ingress = if is_webhook {
+        &state.webhook_ingress
+    } else {
+        &state.ingress
+    };
+    let permit = match ingress.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => return admission::limited_response(StatusCode::SERVICE_UNAVAILABLE),
     };
-    match tokio::time::timeout(std::time::Duration::from_secs(30), next.run(request)).await {
+    let deadline = request_deadline(request.uri().path());
+    match tokio::time::timeout(deadline, next.run(request)).await {
         Ok(response) => admission::hold_response(response, permit),
         Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
+    }
+}
+/// Time a handler has to produce its response head. MCP `tools/call` answers
+/// only when the run ends (`layeragent_run` is synchronous for MCP clients, like
+/// the stdio bridge), so `/mcp` gets the run ceiling instead of the REST budget;
+/// it stays owner-only, holds a stream lease and is cancelled by daemon shutdown.
+fn request_deadline(path: &str) -> std::time::Duration {
+    if path == "/mcp" || path.starts_with("/mcp/") {
+        std::time::Duration::from_secs(4 * 60 * 60)
+    } else {
+        std::time::Duration::from_secs(30)
     }
 }
 async fn owner_only(request: Request, next: Next) -> Response {
@@ -312,6 +353,7 @@ async fn authenticate(State(state): State<ApiState>, mut request: Request, next:
             .unwrap_or("");
         let mut identity = None;
         if let Ok(expected) = std::env::var(&config.gateway.token_env)
+            && expected.trim().len() >= 32
             && constant_eq(token, &expected)
         {
             identity = Some(Identity {
@@ -324,6 +366,7 @@ async fn authenticate(State(state): State<ApiState>, mut request: Request, next:
         }
         for access in &config.access {
             if let Ok(expected) = std::env::var(&access.token_env)
+                && expected.trim().len() >= 32
                 && constant_eq(token, &expected)
             {
                 if let Some(existing) = &identity {
@@ -353,6 +396,7 @@ async fn authenticate(State(state): State<ApiState>, mut request: Request, next:
         identity
     };
     let Some(identity) = identity else {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         return StatusCode::UNAUTHORIZED.into_response();
     };
     if identity.read_only && request.method() != axum::http::Method::GET {
@@ -374,7 +418,8 @@ async fn authenticate(State(state): State<ApiState>, mut request: Request, next:
         None
     };
     request.extensions_mut().insert(identity);
-    match tokio::time::timeout(std::time::Duration::from_secs(30), next.run(request)).await {
+    let deadline = request_deadline(request.uri().path());
+    match tokio::time::timeout(deadline, next.run(request)).await {
         Ok(response) => {
             let response = admission::hold_response(response, lease);
             if let Some(stream_lease) = stream_lease {
@@ -470,6 +515,31 @@ async fn session_history(
     i.require_workspace(&store.session(&id, &i.scope.principal).await?.workspace)?;
     Ok(Json(json!(store.history(&id).await?)))
 }
+async fn session_work_state(
+    State(s): State<ApiState>,
+    axum::Extension(i): axum::Extension<Identity>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let store = s.engine.store(&i.scope).await?;
+    i.require_workspace(&store.session(&id, &i.scope.principal).await?.workspace)?;
+    Ok(Json(
+        json!({"state":store.work_state(&id, &i.scope.principal).await?, "observations":store.work_observations(&id,&i.scope.principal).await?, "authority":"unverified notes; not permissions or test evidence"}),
+    ))
+}
+async fn update_session_work_state(
+    State(s): State<ApiState>,
+    axum::Extension(i): axum::Extension<Identity>,
+    Path(id): Path<String>,
+    Json(state): Json<layeragent_storage::WorkState>,
+) -> ApiResult<Json<Value>> {
+    let store = s.engine.store(&i.scope).await?;
+    i.require_workspace(&store.session(&id, &i.scope.principal).await?.workspace)?;
+    Ok(Json(serde_json::to_value(
+        store
+            .update_work_state(&id, &i.scope.principal, state)
+            .await?,
+    )?))
+}
 async fn session_context(
     State(s): State<ApiState>,
     axum::Extension(i): axum::Extension<Identity>,
@@ -536,6 +606,26 @@ async fn run(
     Path(id): Path<String>,
     Json(r): Json<TurnInput>,
 ) -> ApiResult<Response> {
+    let store = s.engine.store(&i.scope).await?;
+    i.require_workspace(&store.session(&id, &i.scope.principal).await?.workspace)?;
+    if r.prompt.trim().is_empty() || r.prompt.len() > 262_144 {
+        return Err(anyhow::anyhow!("prompt must contain 1..262144 bytes").into());
+    }
+    let config = s.engine.config().await;
+    let selected = r.model.as_deref().unwrap_or(&config.primary);
+    config.require_model_egress(selected)?;
+    let priced = config
+        .models
+        .get(selected)
+        .is_some_and(|m| m.input_per_million.is_some() && m.output_per_million.is_some());
+    let budget_usd = if i.owner {
+        config.operator.default_budget_usd.filter(|_| priced)
+    } else {
+        if !priced {
+            return Err(anyhow::anyhow!("delegated tasks require configured model prices").into());
+        }
+        Some(config.operator.default_budget_usd.unwrap_or(1.0))
+    };
     let stream_lease = match s.admission.stream(&i.scope) {
         Ok(lease) => lease,
         Err(status) => return Ok(admission::limited_response(status)),
@@ -544,8 +634,6 @@ async fn run(
         Ok(lease) => lease,
         Err(status) => return Ok(admission::limited_response(status)),
     };
-    let store = s.engine.store(&i.scope).await?;
-    i.require_workspace(&store.session(&id, &i.scope.principal).await?.workspace)?;
     let job = new_id();
     let authority = i.authority.clone();
     let cancel = authority.child_token();
@@ -575,7 +663,7 @@ async fn run(
                     mode: r.mode,
                     execution: r.execution,
                     cooperative: r.cooperative,
-                    budget_usd: None,
+                    budget_usd,
                 },
                 cancel,
             )
@@ -671,15 +759,16 @@ async fn cancel(
         .jobs
         .lock()
         .map_err(|_| anyhow::anyhow!("job lock poisoned"))?;
-    if let Some((scope, token)) = jobs.get(&id) {
+    let cancelled = if let Some((scope, token)) = jobs.get(&id) {
         if scope != &i.scope {
             return Err(anyhow::anyhow!("job inaccessible").into());
         }
         token.cancel();
+        true
     } else {
-        s.engine.cancel(&i.scope, &id)?;
-    }
-    Ok(Json(json!({"cancelled":true})))
+        s.engine.cancel(&i.scope, &id)?
+    };
+    Ok(Json(json!({"cancelled":cancelled})))
 }
 #[derive(Deserialize)]
 struct Approval {
@@ -748,8 +837,54 @@ async fn shutdown(
     s.engine.stop();
     Ok(Json(json!({"stopping":true})))
 }
-async fn models(State(s): State<ApiState>) -> Json<Value> {
-    Json(json!(s.engine.config().await.models))
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelSelection {
+    model: Option<String>,
+}
+
+async fn session_model(
+    State(s): State<ApiState>,
+    axum::Extension(i): axum::Extension<Identity>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let store = s.engine.store(&i.scope).await?;
+    i.require_workspace(&store.session(&id, &i.scope.principal).await?.workspace)?;
+    let selected = store.session_model(&id, &i.scope.principal).await?;
+    let config = s.engine.config().await;
+    Ok(Json(
+        json!({"model":selected.unwrap_or_else(|| config.primary.clone())}),
+    ))
+}
+
+async fn set_session_model(
+    State(s): State<ApiState>,
+    axum::Extension(i): axum::Extension<Identity>,
+    Path(id): Path<String>,
+    Json(selection): Json<ModelSelection>,
+) -> ApiResult<Json<Value>> {
+    let store = s.engine.store(&i.scope).await?;
+    i.require_workspace(&store.session(&id, &i.scope.principal).await?.workspace)?;
+    let config = s.engine.config().await;
+    if let Some(model) = &selection.model {
+        config.require_model_egress(model)?;
+    }
+    store
+        .set_session_model(&id, &i.scope.principal, selection.model.clone())
+        .await?;
+    Ok(Json(
+        json!({"model":selection.model.unwrap_or_else(|| config.primary.clone())}),
+    ))
+}
+
+async fn models(
+    State(s): State<ApiState>,
+    axum::Extension(i): axum::Extension<Identity>,
+) -> ApiResult<Json<Value>> {
+    if !i.owner {
+        return Err(ApiError::forbidden(anyhow::anyhow!("owner required")));
+    }
+    Ok(Json(json!(s.engine.config().await.models)))
 }
 async fn inbox_status(
     State(s): State<ApiState>,
@@ -788,7 +923,7 @@ async fn schema() -> Json<Value> {
     )
 }
 fn schemars_schema() -> Value {
-    json!({"protocol_version":1,"events":["job_started","turn_started","attempt_started","text_delta","attempt_discarded","tool_started","tool_output","tool_completed","approval_required","workspace_diff","turn_completed","failed","interrupted"]})
+    json!({"protocol_version":1,"events":["job_started","turn_started","attempt_started","text_delta","attempt_discarded","tool_started","tool_output","tool_completed","tool_rejected","prompt_redacted","approval_required","workspace_diff","turn_completed","failed","interrupted"]})
 }
 
 async fn verify_subscription(
@@ -830,17 +965,19 @@ async fn webhook(
     body: axum::body::Bytes,
 ) -> ApiResult<Json<Value>> {
     let config = s.engine.config().await;
+    s.engine.require_connection("channel", &name).await?;
     let channel = config
         .channels
         .get(&name)
-        .context("unknown channel")?
+        .context("webhook authentication failed")?
         .clone();
     let secret = channel
         .secret_env
         .as_ref()
         .and_then(|e| std::env::var(e).ok())
         .context("webhook verification secret is required")?;
-    verify_webhook(&channel.kind, &headers, &body, &secret)?;
+    verify_webhook(&channel.kind, &headers, &body, &secret)
+        .map_err(|_| ApiError::unauthorized(anyhow::anyhow!("webhook authentication failed")))?;
     let raw: Value = serde_json::from_slice(&body)?;
     if channel.kind == "slack" && raw["type"] == "url_verification" {
         return Ok(Json(json!({"challenge":raw["challenge"]})));
@@ -850,17 +987,15 @@ async fn webhook(
         if event.is_bot {
             continue;
         }
-        let access = config
-            .access
-            .iter()
-            .find(|a| {
-                a.platform.as_deref() == Some(&name)
-                    && a.sender_id.as_deref() == Some(&event.sender_id)
-                    && a.channel_id
-                        .as_ref()
-                        .is_none_or(|id| id == &event.channel_id)
-            })
-            .context("sender is not authorized")?;
+        let Some(access) = config.access.iter().find(|a| {
+            a.platform.as_deref() == Some(&name)
+                && a.sender_id.as_deref() == Some(&event.sender_id)
+                && a.channel_id
+                    .as_ref()
+                    .is_none_or(|id| id == &event.channel_id)
+        }) else {
+            continue;
+        };
         let scope = Scope {
             tenant: access.tenant.clone(),
             principal: access.principal.clone(),
@@ -926,6 +1061,7 @@ pub fn start_channel_workers(engine: Arc<Engine>) {
                         let destination = item["destination"].as_str().unwrap_or("");
                         let cfg = e.config().await;
                         let response = async {
+                            e.require_connection("channel", name).await?;
                             let access = cfg
                                 .access
                                 .iter()
@@ -1024,7 +1160,11 @@ pub fn start_channel_workers(engine: Arc<Engine>) {
                             && a.platform.as_deref() == item["channel"].as_str()
                             && !a.read_only
                     });
-                    let outcome = if !authorized {
+                    let active = engine
+                        .require_connection("channel", item["channel"].as_str().unwrap_or(""))
+                        .await
+                        .is_ok();
+                    let outcome = if !authorized || !active {
                         Delivery::Rejected("channel authority was revoked".into())
                     } else if let Some(channel) =
                         current.channels.get(item["channel"].as_str().unwrap_or(""))
@@ -1179,6 +1319,10 @@ async fn deliver_one(
     }
 }
 pub fn verify_webhook(kind: &str, headers: &HeaderMap, body: &[u8], secret: &str) -> Result<()> {
+    anyhow::ensure!(
+        secret.trim().len() >= 16,
+        "webhook secret must contain at least 16 non-whitespace bytes"
+    );
     let header = |key: &str| headers.get(key).and_then(|v| v.to_str().ok()).unwrap_or("");
     match kind {
         "telegram" => anyhow::ensure!(
@@ -1189,7 +1333,7 @@ pub fn verify_webhook(kind: &str, headers: &HeaderMap, body: &[u8], secret: &str
             let timestamp = header("x-slack-request-timestamp");
             let time = timestamp.parse::<i64>()?;
             anyhow::ensure!(
-                (layeragent_protocol::now_ms() / 1000 - time).abs() <= 300,
+                (layeragent_protocol::now_ms() / 1000).abs_diff(time) <= 300,
                 "expired Slack signature"
             );
             let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())?;
@@ -1379,9 +1523,49 @@ mod tests {
         assert!(same_origin(&headers));
     }
     #[test]
+    fn weak_signing_keys_and_extreme_slack_timestamps_are_rejected() -> Result<()> {
+        let body = b"{\"message\":\"fixture\"}";
+        for secret in ["", "short", "fixture-signing-secret-123456"] {
+            let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())?;
+            mac.update(body);
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "x-hub-signature-256",
+                format!("sha256={}", hex::encode(mac.finalize().into_bytes())).parse()?,
+            );
+            assert_eq!(
+                verify_webhook("webhook", &headers, body, secret).is_ok(),
+                secret.len() >= 16
+            );
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert("x-slack-request-timestamp", i64::MIN.to_string().parse()?);
+        assert!(verify_webhook("slack", &headers, body, "fixture-signing-secret-123456").is_err());
+        let timestamp = (layeragent_protocol::now_ms() / 1000).to_string();
+        let mut mac = Hmac::<Sha256>::new_from_slice(b"fixture-signing-secret-123456")?;
+        mac.update(format!("v0:{timestamp}:").as_bytes());
+        mac.update(body);
+        headers.insert("x-slack-request-timestamp", timestamp.parse()?);
+        headers.insert(
+            "x-slack-signature",
+            format!("v0={}", hex::encode(mac.finalize().into_bytes())).parse()?,
+        );
+        assert!(verify_webhook("slack", &headers, body, "fixture-signing-secret-123456").is_ok());
+        Ok(())
+    }
+
+    #[test]
     fn rejects_forged_webhooks() {
         assert!(verify_webhook("telegram", &HeaderMap::new(), b"{}", "secret").is_err());
         assert!(verify_webhook("slack", &HeaderMap::new(), b"{}", "secret").is_err());
+    }
+    #[test]
+    fn mcp_runs_outlive_the_rest_request_deadline() {
+        let rest = std::time::Duration::from_secs(30);
+        assert_eq!(request_deadline("/v1/sessions"), rest);
+        assert_eq!(request_deadline("/mcpx"), rest);
+        assert!(request_deadline("/mcp") >= std::time::Duration::from_secs(3600));
+        assert!(request_deadline("/mcp/") >= std::time::Duration::from_secs(3600));
     }
     #[test]
     fn unicode_chunks_respect_limits() {

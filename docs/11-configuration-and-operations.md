@@ -24,7 +24,7 @@ Use [examples/config.toml](../examples/config.toml) as an annotated reference. K
 | `policy.read_roots` / `write_roots` | Additional absolute scoped roots |
 | `policy.protected_paths` | Metadata paths kept protected |
 | `policy.network` + `allow_domains` | Confined shell network policy |
-| `policy.limits` | Resource ceilings; delegated cgroups are opt-in and fail closed |
+| `policy.limits` | Resource ceilings; aggregate limits (`cgroup = true`) are the default and fail closed |
 | `privacy.local_models_only` | Forbid remote model endpoints |
 | `privacy.allowed_providers` | Restrict eligible providers and fallbacks |
 | `models.NAME.team_access` | What the model may do in a cooperative team: `write` (default), `read` or `none` |
@@ -36,9 +36,11 @@ Use [examples/config.toml](../examples/config.toml) as an annotated reference. K
 | `models.NAME.cache_read_per_million` / `cache_write_per_million` | Prices of cached input; the input price when unset |
 | `browser.enabled` / `allow_domains` | Separate browser network policy |
 
-Default process ceilings include 120 CPU seconds, a 256 MiB individual-file limit and 256 open files. Memory/pid/cgroup quotas need workload-specific configuration and a supporting host. The service template additionally provides aggregate limits.
+Default process ceilings include 120 CPU seconds, a 256 MiB individual-file limit and 256 open files. Workloads also get an address-space backstop of `max(4 × memory_bytes, 16 GiB)`; JVMs on large hosts may need `-Xmx`. The managed browser is exempt from the address-space backstop because Chromium reserves very large virtual ranges.
 
-`doctor` validates the selected configuration and reports `required` for each JSON check. Namespaces, Landlock and Python are required. Node is optional; cgroup delegation is required only when `policy.limits.cgroup = true`. An unavailable optional check prints `WARN` and does not block the command. Requesting unavailable cgroups still fails closed, and effective enforcement is checked again during execution.
+`policy.limits.cgroup` defaults to `true` and means an aggregate memory, swap, process and CPU ceiling for each workload, including interactive terminals. LayerAgent uses a delegated cgroup v2 leaf when one is available, otherwise a transient systemd user scope whose limits are read back before they are trusted. When neither can be established, execution is refused. `cgroup = false` is an explicit opt-out to per-process limits only; `doctor` shows it as a warning. Configuration files that already contain `cgroup = false` keep the per-process behavior until edited.
+
+`doctor` validates the selected configuration and reports `required` for each JSON check. Namespaces, Landlock and Python are required. Node is optional; an aggregate limit backend is required while `policy.limits.cgroup = true`. An unavailable optional check prints `WARN` and does not block the command. Effective enforcement is checked again during execution.
 
 For full native qualification, install the scoped AppArmor profiles when needed, authenticate with `sudo -v` in your terminal and run `python3 tests/verify.py --native`. The runner creates a transient delegated systemd service for the tests; it requires systemd 254+ and does not install a persistent daemon. A successful run qualifies that host and source snapshot, not every Linux distribution.
 

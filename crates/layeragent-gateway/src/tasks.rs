@@ -156,23 +156,37 @@ pub(super) async fn create(
     let config = s.engine.config().await;
     // The operator's default budget applies when the task sets none and the
     // selected model has the prices it needs.
+    let effective_model = if let Some(model) = &r.model {
+        Some(model.clone())
+    } else if let Some(session) = &r.session_id {
+        let owned = store.session(session, &i.scope.principal).await?;
+        i.require_workspace(&owned.workspace)?;
+        store.session_model(session, &i.scope.principal).await?
+    } else {
+        None
+    };
+    let effective_model = effective_model.unwrap_or_else(|| config.primary.clone());
     let mut r = r;
     if r.budget_usd.is_none()
         && let Some(default) = config.operator.default_budget_usd
     {
-        let selected = r.model.clone().unwrap_or_else(|| config.primary.clone());
+        let selected = effective_model.clone();
         if config.models.get(&selected).is_some_and(|model| {
             model.input_per_million.is_some() && model.output_per_million.is_some()
         }) {
             r.budget_usd = Some(default);
         }
     }
+    if !i.owner {
+        let ceiling = config.operator.default_budget_usd.unwrap_or(1.0);
+        r.budget_usd = Some(r.budget_usd.unwrap_or(ceiling).min(ceiling));
+    }
     if let Some(budget) = r.budget_usd {
         if !(budget.is_finite() && budget > 0.0) {
             return Err(anyhow::anyhow!("budget_usd must be positive").into());
         }
         // Unpriced usage is charged as zero, which would escape the budget.
-        let selected = r.model.clone().unwrap_or_else(|| config.primary.clone());
+        let selected = effective_model.clone();
         let model = config
             .models
             .get(&selected)
@@ -205,7 +219,7 @@ pub(super) async fn create(
             }
         }
         // The operator decides per model what may run in a team.
-        let selected = r.model.clone().unwrap_or_else(|| config.primary.clone());
+        let selected = effective_model.clone();
         for alias in std::iter::once(&selected).chain(options.role_models.values()) {
             config.require_team_model(alias, false)?;
         }
@@ -257,7 +271,7 @@ pub(super) async fn create(
     } else {
         None
     };
-    let alias = r.model.clone().unwrap_or_else(|| config.primary.clone());
+    let alias = effective_model.clone();
     let provider = config
         .models
         .get(&alias)
@@ -346,7 +360,7 @@ pub(super) async fn create(
         TaskCreate::Replayed(task) => (task, StatusCode::OK),
     };
     if should_start(&s, &task) {
-        start(&s, &i, &task, r.model.clone());
+        start(&s, &i, &task, Some(effective_model))?;
     }
     Ok((status, Json(task)).into_response())
 }
@@ -364,15 +378,25 @@ fn should_start(s: &ApiState, task: &Task) -> bool {
         .unwrap_or(false)
 }
 
-pub(super) fn start(s: &ApiState, i: &Identity, task: &Task, model: Option<String>) {
+pub(super) fn start(
+    s: &ApiState,
+    i: &Identity,
+    task: &Task,
+    model: Option<String>,
+) -> ApiResult<()> {
+    let job_lease;
     let cancel = i.authority.child_token();
     {
-        let Ok(mut jobs) = s.jobs.lock() else {
-            return;
-        };
+        let mut jobs = s
+            .jobs
+            .lock()
+            .map_err(|_| anyhow::anyhow!("job lock unavailable"))?;
         if jobs.contains_key(&task.id) {
-            return;
+            return Ok(());
         }
+        job_lease = s.admission.job(&i.scope).map_err(|status| {
+            ApiError::with_status(status, anyhow::anyhow!("concurrent task limit reached"))
+        })?;
         jobs.insert(task.id.clone(), (i.scope.clone(), cancel.clone()));
     }
     let engine = s.engine.clone();
@@ -385,6 +409,7 @@ pub(super) fn start(s: &ApiState, i: &Identity, task: &Task, model: Option<Strin
     let (effort, bridge, mode, execution) = (task.effort, task.bridge, task.mode, task.execution);
     let budget_usd = task.budget_usd;
     tokio::spawn(async move {
+        let _job_lease = job_lease;
         let _registration = JobRegistration {
             jobs: jobs.clone(),
             id: id.clone(),
@@ -426,6 +451,7 @@ pub(super) fn start(s: &ApiState, i: &Identity, task: &Task, model: Option<Strin
             }
         }
     });
+    Ok(())
 }
 
 /// What a task spent, broken down by model and agent depth, with hints on
@@ -685,6 +711,13 @@ pub(super) async fn artifact(
         }) {
             return Err(not_found());
         }
+    }
+    if let Some(session) = &q.session {
+        let session = store
+            .session(session, &i.scope.principal)
+            .await
+            .map_err(|_| not_found())?;
+        i.require_workspace(&session.workspace)?;
     }
     let value = store
         .artifact_scoped(

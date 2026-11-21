@@ -26,3 +26,10 @@ service.env
 submission-*.json
 control-*.json
 receipts.sqlite*
+
+# Local editor sessions and installed JavaScript dependencies.
+/.claude/
+node_modules/
+
+# Working audit dossiers include unpublished findings.
+/SECURITY-AUDIT*.md

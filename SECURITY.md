@@ -19,7 +19,7 @@ The public repository is [maxilagv/agent-layer](https://github.com/maxilagv/agen
 | Credential handling | Environment/keyring references, exact registration and plaintext redaction | Heuristic detection is not a universal secret classifier |
 | History and replay | Sanitized durable copies and original-argument fingerprints | Live tool arguments remain exact; old data needs operator review |
 | Signed model metadata | Preserve clean atomic units; reject detected sensitive signed units | Never rewrite signed thinking in place |
-| Backups | Authenticated age encryption, manifests, offline home lock | Keep the private identity separately; exercise restoration |
+| Backups | Age encryption plus Ed25519-signed manifests, external signer pin, offline home lock | Keep the private identity separately; exercise restoration |
 
 ## Explicit limits
 

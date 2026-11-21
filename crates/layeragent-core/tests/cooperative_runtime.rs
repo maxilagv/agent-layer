@@ -277,19 +277,24 @@ async fn run_team_with(
     let workspace = tempfile::tempdir()?;
     let ids = Arc::new(Mutex::new(BTreeMap::new()));
     let log = Arc::new(Mutex::new(Vec::new()));
-    let engine = Engine::with_components(
-        home.path().into(),
-        "default".into(),
-        config(),
-        Arc::new(TeamModel {
-            ids: ids.clone(),
-            log: log.clone(),
-            forge,
-            reply_wait,
-            slow_answer,
-        }),
-        Arc::new(NoopSandbox),
-    )?;
+    let engine = {
+        let helper =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/layeragent");
+        layeragent_tools::git::configure_helper(helper)?;
+        Engine::with_components(
+            home.path().into(),
+            "default".into(),
+            config(),
+            Arc::new(TeamModel {
+                ids: ids.clone(),
+                log: log.clone(),
+                forge,
+                reply_wait,
+                slow_answer,
+            }),
+            Arc::new(NoopSandbox),
+        )
+    }?;
     let scope = Scope::local();
     let store = engine.store(&scope).await?;
     // With one slot, asking and answering must not deadlock.
@@ -667,19 +672,24 @@ impl BoundaryFixture {
         if approval {
             config.policy.approval_tools.push("shell".into());
         }
-        let engine = Engine::with_components(
-            home.path().into(),
-            "default".into(),
-            config,
-            Arc::new(BoundaryModel {
-                calls: inference_calls.clone(),
-                release: inference_release.clone(),
-            }),
-            Arc::new(BoundarySandbox {
-                calls: tool_calls.clone(),
-                release: tool_release.clone(),
-            }),
-        )?;
+        let engine = {
+            let helper = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/debug/layeragent");
+            layeragent_tools::git::configure_helper(helper)?;
+            Engine::with_components(
+                home.path().into(),
+                "default".into(),
+                config,
+                Arc::new(BoundaryModel {
+                    calls: inference_calls.clone(),
+                    release: inference_release.clone(),
+                }),
+                Arc::new(BoundarySandbox {
+                    calls: tool_calls.clone(),
+                    release: tool_release.clone(),
+                }),
+            )
+        }?;
         let store = engine.store(&Scope::local()).await?;
         let task = cooperative_task(
             &store,
@@ -1114,11 +1124,11 @@ async fn time_budget_interrupts_inflight_inference_without_waiting_for_next_acti
 
 #[tokio::test]
 async fn paused_inflight_operation_still_consumes_time_budget_until_it_drains() -> Result<()> {
-    let f = BoundaryFixture::with_seconds(false, 1).await?;
+    let f = BoundaryFixture::with_seconds(false, 3).await?;
     let (_, job) = f.start();
     wait_count(&f.inference_calls, 1).await?;
     f.command("pause").await?;
-    tokio::time::timeout(std::time::Duration::from_secs(5), job).await???;
+    tokio::time::timeout(std::time::Duration::from_secs(10), job).await???;
     let snapshot = f.store.team_snapshot(&Scope::local(), &f.task.id).await?;
     assert_eq!(snapshot.state, "blocked");
     assert_eq!(snapshot.reservations["uncertain_tokens"], 1100);

@@ -2089,3 +2089,6 @@ pre {
     transform: none !important;
   }
 }
+
+.approval-review { max-height: 60vh; overflow: auto; direction: ltr; unicode-bidi: isolate; }
+.approval-review .details__pre { max-height: none; overflow: visible; white-space: pre-wrap; overflow-wrap: anywhere; }
